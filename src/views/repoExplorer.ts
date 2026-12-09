@@ -459,7 +459,8 @@ export class RepoExplorerProvider implements vscode.TreeDataProvider<ExplorerNod
       item.description = summarize(below);
       item.contextValue += ' repos';
     } else if (this.store.isScanned(fsPath)) {
-      item.description = 'no git';
+      // Searched, and no repo in it: an ordinary folder, which needs no words.
+      return item;
     } else if (this.isExcluded(fsPath)) {
       item.description = 'excluded';
     } else {

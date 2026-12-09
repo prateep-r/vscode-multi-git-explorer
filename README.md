@@ -303,11 +303,10 @@ To customize the colors, see [Colors](#colors).
 | `no upstream` | The branch has never been pushed |
 | `submodule` | The repo is a submodule of the repo that contains it |
 
-**Folders that aren't repos** show one of:
+**Folders that aren't repos** show nothing when there are no repos inside, or one of:
 
 | Text | Meaning |
 | --- | --- |
-| `no git` | No repos inside |
 | `not scanned` | Deeper than the scan limit. Expand it, or right-click and choose **Scan This Folder** |
 | `excluded` | Listed in `multiGitExplorer.exclude` |
 

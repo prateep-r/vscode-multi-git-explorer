@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A folder that was searched and holds no repos no longer says `no git` after its name. `not scanned` and `excluded` still say why a folder shows no repos.
+
 ## 1.4.0
 
 - **Fetch All, Pull All, Push All and Refresh All on a folder or group.** Right-click a folder that holds repos but isn't one, or a group in **Git Repositories** such as *Behind remote*, to run git in every repo it counts, a few at a time (`maxConcurrency`), with progress you can cancel.

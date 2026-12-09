@@ -117,7 +117,7 @@ GIT_REPOS = (
 def repo_explorer(sel=True):
     return (
         row(0, 'closed', 'archive', '287 repos · all clean')
-        + row(0, 'closed', 'docs', 'no git')
+        + row(0, 'closed', 'docs', '')
         + row(0, 'closed', 'frontend', '3 repos · ●1')
         + row(0, 'open', 'services', '9 repos · !2 ●2 ↑2 ↓2')
         + row(1, 'closed', 'api-gateway', '⎇ main · ●2 +1 ?1', '4', 'am')

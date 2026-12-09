@@ -96,7 +96,7 @@ test('Repo Explorer writes branch and state after folder names', async ({ explor
   assert.match(describe(auth).contextValue!, /\bcanPush\b/);
   const src = await byName(auth, 'src');
   assert.equal(describe(src).description, undefined, 'folders inside a repo stay plain');
-  assert.equal(describe(await byName(undefined, 'docs')).description, 'no git');
+  assert.equal(describe(await byName(undefined, 'docs')).description, undefined, 'a folder without repos says nothing');
 
   const archive = await byName(undefined, 'archive');
   assert.match(String(describe(archive).description), /^\d+ repos · all clean$/);
