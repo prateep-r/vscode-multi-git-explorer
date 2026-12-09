@@ -5,6 +5,17 @@ export function withSep(dir: string): string {
   return dir.endsWith(path.sep) ? dir : dir + path.sep;
 }
 
+/**
+ * Tells whether a folder has an entry called `name`, given the names read
+ * from it. With `caseless`, as on macOS and Windows, `Readme.md` is there
+ * when the disk has `README.md`, as it is to anything that opens it.
+ */
+export function nameLookup(names: readonly string[], caseless: boolean): (name: string) => boolean {
+  const fold = (name: string) => (caseless ? name.toLowerCase() : name);
+  const known = new Set(names.map(fold));
+  return name => known.has(fold(name));
+}
+
 /** Whether `fsPath` is strictly inside the folder `dir`. */
 export function isInside(fsPath: string, dir: string): boolean {
   return fsPath !== dir && fsPath.startsWith(withSep(dir));
@@ -32,4 +43,33 @@ export function firstPartBelow(fsPath: string, dir: string): string {
  */
 export function literalGlob(text: string): string {
   return text.replace(/[*?[{}]/g, c => `[${c}]`);
+}
+
+/**
+ * A path as it reads under a workspace folder. git writes real paths, with
+ * symbolic links followed (`/private/var/…` for `/var/…` on macOS), while
+ * VS Code reports files under the folders as they were opened. `folders`
+ * pairs each folder's real path with the path it was opened by.
+ */
+export function underOpenedFolder(fsPath: string, folders: readonly (readonly [real: string, opened: string])[]): string {
+  for (const [real, opened] of folders) {
+    if (isAtOrInside(fsPath, real)) return opened + fsPath.slice(real.length);
+  }
+  return fsPath;
+}
+
+/**
+ * Drops from `kept` the paths at or inside a removed one. One pass over
+ * `kept`, however many were removed, as a folder goes with thousands of files.
+ */
+export function forgetRemoved(kept: Map<string, unknown> | Set<string>, removed: ReadonlySet<string>): void {
+  for (const key of [...kept.keys()]) {
+    for (let p = key; ; p = path.dirname(p)) {
+      if (removed.has(p)) {
+        kept.delete(key);
+        break;
+      }
+      if (path.dirname(p) === p) break;
+    }
+  }
 }

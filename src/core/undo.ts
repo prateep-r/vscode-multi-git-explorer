@@ -41,14 +41,40 @@ export function undoLabel(kind: FileOpKind, names: readonly string[], newName?: 
   }
 }
 
-/** Done and undone operations: undoing moves one from done to undone, redoing back. A new operation clears undone. */
+/** The most operations kept for undoing; older ones are forgotten. */
+export const MAX_UNDO_OPS = 50;
+/** The most memory, in bytes, that the kept operations may hold, such as the contents of deleted files. */
+export const MAX_UNDO_BYTES = 100_000_000;
+
+/**
+ * Done and undone operations: undoing moves one from done to undone, redoing
+ * back. A new operation clears undone. The oldest are forgotten once there
+ * are more than `maxOps`, or they hold more than `maxBytes` together, so a
+ * long session doesn't keep every file it ever deleted in memory.
+ */
 export class UndoStack<T> {
   private done: T[] = [];
   private undone: T[] = [];
+  private readonly bytes = new Map<T, number>();
 
-  record(op: T): void {
+  constructor(
+    private readonly maxOps = MAX_UNDO_OPS,
+    private readonly maxBytes = MAX_UNDO_BYTES,
+  ) {}
+
+  /** Records an operation that holds `bytes` of memory for undoing it. */
+  record(op: T, bytes = 0): void {
     this.done.push(op);
+    for (const dropped of this.undone) this.bytes.delete(dropped);
     this.undone = [];
+    this.bytes.set(op, bytes);
+    let held = 0;
+    for (const size of this.bytes.values()) held += size;
+    while (this.done.length > this.maxOps || (held > this.maxBytes && this.done.length > 0)) {
+      const oldest = this.done.shift()!;
+      held -= this.bytes.get(oldest)!;
+      this.bytes.delete(oldest);
+    }
   }
 
   get canUndo(): boolean {
@@ -74,6 +100,11 @@ export class UndoStack<T> {
 
   redoneOp(op: T): void {
     this.done.push(op);
+  }
+
+  /** Drops an operation that was taken off and couldn't be undone or redone, with the memory it held. */
+  forget(op: T): void {
+    this.bytes.delete(op);
   }
 
   /** Puts back an operation the user chose not to undo. */

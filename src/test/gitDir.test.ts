@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
-import { readFileSync, writeFileSync } from 'fs';
+import { readFileSync, realpathSync, writeFileSync } from 'fs';
 import * as path from 'path';
 import { readStatus } from '../core/git';
-import { readFingerprint } from '../core/gitDir';
+import { readCheapState, readFingerprint } from '../core/gitDir';
 import { git, makeRepo, makeTempDir, write } from './helpers';
 
 let tmp: ReturnType<typeof makeTempDir>;
@@ -119,4 +119,14 @@ test('readFingerprint finds the upstream however the config writes it', async ()
   const before = await readFingerprint(repo);
   git(repo, 'update-ref', 'refs/remotes/origin/main', commitAside(repo));
   assert.notEqual(await readFingerprint(repo), before);
+});
+
+test('readCheapState says where a linked worktree keeps its git directory, and nothing for a plain repo', async () => {
+  const main = makeRepo(path.join(tmp.dir, 'linked', 'main'));
+  const linked = path.join(tmp.dir, 'linked', 'wt');
+  git(main, 'worktree', 'add', '-q', '-b', 'wt', linked);
+  assert.equal((await readCheapState(main))?.gitDir, undefined);
+  const state = await readCheapState(linked);
+  assert.equal(state?.branch, 'wt');
+  assert.equal(realpathSync(state!.gitDir!), realpathSync(path.join(main, '.git', 'worktrees', 'wt')));
 });

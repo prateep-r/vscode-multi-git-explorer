@@ -3,7 +3,7 @@ import { writeFileSync } from 'fs';
 import { after, before, test } from 'node:test';
 import * as path from 'path';
 import { discoverRepos } from '../core/discovery';
-import { checkIgnore, parseCheckIgnore, readStatus, runGit } from '../core/git';
+import { checkIgnore, parseCheckIgnore, readStatus, runGit, type GitError } from '../core/git';
 import { readCheapState } from '../core/gitDir';
 import { git, makeRepo, makeTempDir, write } from './helpers';
 
@@ -136,6 +136,15 @@ test('checkIgnore reports ignored paths like the git extension, leaving out path
 test('runGit reports a git that fails to start, and one that runs too long', async () => {
   await assert.rejects(runGit(tmp.dir, ['status'], { gitPath: path.join(tmp.dir, 'no-such-git') }), (error: Error) => /ENOENT/.test(error.message));
   await assert.rejects(runGit(tmp.dir, ['5'], { gitPath: 'sleep', timeoutMs: 50 }), /git 5 timed out/);
+  await assert.rejects(runGit(tmp.dir, ['5'], { gitPath: 'sleep', timeoutMs: 50 }), (error: GitError) => error.timedOut);
+  await assert.rejects(runGit(tmp.dir, ['not-a-command']), (error: GitError) => !error.timedOut);
+
+  // Stopped by its signal, it fails at once rather than when the program ends.
+  const stop = new AbortController();
+  const started = Date.now();
+  setTimeout(() => stop.abort(), 50);
+  await assert.rejects(runGit(tmp.dir, ['5'], { gitPath: 'sleep', signal: stop.signal }), /git 5 cancelled/);
+  assert.ok(Date.now() - started < 2_000);
 });
 
 test('checkIgnore asks git nothing for no paths', async () => {

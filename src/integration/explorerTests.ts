@@ -127,6 +127,27 @@ export function registerExplorerTests(): void {
       }),
     ));
 
+  test('what the tree remembers of a folder goes when the folder is removed', ({ explorer }) =>
+    withScratch(async dir => {
+      const kept = explorer as unknown as { dirNodes: Map<string, unknown> };
+      const sub = path.join(dir, 'sub');
+      await explorer.getChildren({ uri: vscode.Uri.file(dir), isDir: true });
+      assert.ok(kept.dirNodes.has(sub), 'its row was handed out');
+      rmSync(sub, { recursive: true });
+      await waitFor('the folder to be forgotten', () => !kept.dirNodes.has(sub));
+      assert.ok(kept.dirNodes.has(dir), 'not the folder it was in');
+
+      // Removed and made again at once, as saving through a temporary file does: still the same row.
+      const other = path.join(dir, 'other');
+      mkdirSync(other);
+      await waitForList(async () => names(await explorer.getChildren({ uri: vscode.Uri.file(dir), isDir: true })), '.', l => l.includes('other'));
+      const row = kept.dirNodes.get(other);
+      rmSync(other, { recursive: true });
+      mkdirSync(other);
+      await new Promise(resolve => setTimeout(resolve, 1_000));
+      assert.equal(kept.dirNodes.get(other), row, 'kept, as the folder is there');
+    }));
+
   test('.gitignore files are read again when they change, appear or go away, nearest first', ({ explorer }) =>
     withScratch(dir =>
       withExplorerSettings({ excludeGitIgnore: true }, async () => {

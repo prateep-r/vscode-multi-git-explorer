@@ -34,7 +34,10 @@ export class ReposViewProvider implements vscode.TreeDataProvider<ReposNode>, vs
   constructor(private readonly store: RepoStore) {
     this.disposables = [
       store.onDidChangeRepos(() => this.scheduleRefresh()),
-      store.onDidDiscover(() => this.scheduleRefresh()),
+      store.onDidDiscover(() => {
+        for (const root of [...this.repoNodes.keys()]) if (!store.get(root)) this.repoNodes.delete(root);
+        this.scheduleRefresh();
+      }),
       this._onDidChangeTreeData,
     ];
   }

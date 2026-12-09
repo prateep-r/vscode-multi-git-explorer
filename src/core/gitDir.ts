@@ -23,6 +23,11 @@ export interface CheapState {
   /** Time of the last fetch (mtime of FETCH_HEAD), in ms. */
   lastFetch?: number;
   hasRemote: boolean;
+  /**
+   * The git directory, when it isn't `.git` in the repo: a linked worktree's
+   * (`main/.git/worktrees/name`) or a submodule's (`parent/.git/modules/name`).
+   */
+  gitDir?: string;
 }
 
 export interface GitDirs {
@@ -65,6 +70,7 @@ export async function readCheapState(root: string): Promise<CheapState | undefin
     operation,
     hasRemote: /^\s*\[remote\s+"/m.test(config),
   };
+  if (gitDir !== path.join(root, '.git')) state.gitDir = gitDir;
   const ref = /^ref:\s*refs\/heads\/(.+)$/m.exec(head);
   if (ref) {
     state.branch = ref[1].trim();

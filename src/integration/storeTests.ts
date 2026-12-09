@@ -2,9 +2,10 @@
 // failed checks, window focus, and its settings.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'child_process';
-import { mkdirSync, rmSync } from 'fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { DEFAULT_PACING } from '../core/pacing';
 import { Priority } from '../core/queue';
 import { LARGE_WORKSPACE_REPOS, RepoStore, STARTUP_PAUSE_MS, type RepoEntry } from '../store';
 import { RepoDecorationProvider } from '../views/decorations';
@@ -232,6 +233,205 @@ export function registerStoreTests(): void {
       }
     } finally {
       rmSync(parent, { recursive: true, force: true });
+    }
+  });
+
+  test('a check that finds a repo as it was draws nothing again, unless the check was asked for', async ({ store }) => {
+    const root = at('services', 'search');
+    await waitFor('search to be checked', () => store.get(root)?.status);
+    const queue = (store as unknown as { queue: { onIdle(): Promise<void> } }).queue;
+    await queue.onIdle();
+    const told: string[] = [];
+    const sub = store.onDidChangeRepos(roots => void told.push(...roots));
+    try {
+      // As the store checks by itself: after a file changed, on focus and in the background.
+      store.refresh(root, Priority.User, false);
+      await queue.onIdle();
+      await new Promise(r => setTimeout(r, 300));
+      assert.ok(!told.includes(root), 'nothing changed, so nothing to draw');
+      store.refresh(root);
+      await waitFor('the check that was asked for', () => told.includes(root));
+      told.length = 0;
+      // Refresh in the view's title bar asks for every repo.
+      store.refreshAll(Priority.User);
+      await waitFor('every repo', () => told.includes(root));
+    } finally {
+      sub.dispose();
+      await queue.onIdle();
+    }
+  });
+
+  test('a search that finds the same repos draws nothing again, unless the search was asked for', async ({ store }) => {
+    await store.discover();
+    let told = 0;
+    const sub = store.onDidDiscover(() => void told++);
+    try {
+      await store.discover();
+      assert.equal(told, 0, 'as when a file is made in a folder outside any repo');
+      await store.discover(true);
+      assert.equal(told, 1, 'as for Refresh, or a setting that changes what the rows say');
+    } finally {
+      sub.dispose();
+    }
+  });
+
+  test('repos whose check timed out rest before the next, and fewer are checked at once meanwhile', async () => {
+    const pacing = { ...DEFAULT_PACING, debounceMs: 20, maxWaitMs: 50, retryMs: 400, maxRetryMs: 400 };
+    // No git status finishes in a millisecond, so every check times out.
+    const fresh = new RepoStore({ appendLine: () => undefined } as unknown as vscode.OutputChannel, { statusTimeoutMs: 1, pacing });
+    const inner = fresh as unknown as {
+      check(entry: RepoEntry): Promise<void>;
+      scheduleRefresh(root: string): void;
+      queue: { concurrency: number; onIdle(): Promise<void> };
+      pacer: { finished(key: string, now: number, durationMs: number, timedOut: boolean): void; forget(key: string): void };
+    };
+    const [active, other] = [at('services', 'search'), at('services', 'notification')];
+    let restore = () => {};
+    try {
+      await fresh.discover();
+      const allowed = inner.queue.concurrency;
+      fresh.refresh(active);
+      await waitFor('the first timeout', () => fresh.get(active)?.error);
+      assert.match(fresh.get(active)!.error!, /timed out/);
+      const halved = Math.max(1, Math.floor(allowed / 2));
+      assert.equal(inner.queue.concurrency, halved, 'half as many at once');
+      await inner.check(fresh.get(active)!);
+      assert.equal(inner.queue.concurrency, halved, 'a repo that times out again counts once');
+      // A repo that went away while git ran isn't remembered.
+      await inner.check({ ...fresh.get(active)!, root: at('services', 'gone-meanwhile') });
+      assert.equal(inner.queue.concurrency, halved);
+      fresh.refresh(other);
+      await waitFor('the second timeout', () => fresh.get(other)?.error);
+
+      const checked: string[] = [];
+      restore = stub(inner, 'check', async (entry: RepoEntry) => void checked.push(entry.root));
+      await vscode.window.showTextDocument(vscode.Uri.file(path.join(active, 'README.md')));
+      fresh.refreshAll();
+      await fresh.refreshChanged();
+      await inner.queue.onIdle();
+      assert.ok(checked.length > 0, 'the others are checked');
+      assert.ok(!checked.includes(active) && !checked.includes(other), 'the two that timed out are left alone');
+      fresh.refreshAll(Priority.User);
+      await inner.queue.onIdle();
+      assert.ok(checked.includes(active) && checked.includes(other), 'unless the user asks');
+
+      // A file changes, and before its check starts another one times out: the check waits out the rest.
+      checked.length = 0;
+      inner.pacer.forget(active);
+      const started = Date.now();
+      inner.scheduleRefresh(active);
+      inner.pacer.finished(active, Date.now(), 1, true);
+      await waitFor('the check after the rest', () => checked.includes(active));
+      assert.ok(Date.now() - started >= 350, 'not before the repo has rested');
+    } finally {
+      fresh.dispose();
+      restore();
+      await vscode.commands.executeCommand('workbench.action.closeAllEditors');
+    }
+  });
+
+  test('changes to files git ignores, such as logs and a build\'s output, don\'t have the repo checked', async ({ store }) => {
+    const root = at('services', 'notification');
+    await waitFor('the repo to be checked', () => store.get(root)?.status);
+    const inner = store as unknown as {
+      check(entry: RepoEntry): Promise<void>;
+      scheduleRefresh(root: string, fsPath?: string): void;
+      queue: { onIdle(): Promise<void> };
+    };
+    const pause = (ms: number) => new Promise(r => setTimeout(r, ms));
+    const exclude = path.join(root, '.git', 'info', 'exclude');
+    const before = readFileSync(exclude, 'utf8');
+    const made = ['a.testlog', 'b.testlog', 'shown-by-test.txt', 'ignore-test'].map(name => path.join(root, name));
+    const check = inner.check;
+    let checks = 0;
+    let restore = () => {};
+    const config = vscode.workspace.getConfiguration('git');
+    try {
+      writeFileSync(exclude, `${before}\n*.testlog\nignore-test/\n`);
+      // Let the check that change sets off run first.
+      await pause(1500);
+      await inner.queue.onIdle();
+      restore = stub(inner, 'check', (entry: RepoEntry) => {
+        if (entry.root === root) checks++;
+        return check.call(store, entry);
+      });
+
+      writeFileSync(made[0], 'one\n');
+      await pause(1500);
+      assert.equal(checks, 0, 'git is asked whether it ignores the file, and it does');
+      writeFileSync(made[0], 'two\n');
+      mkdirSync(made[3]);
+      writeFileSync(path.join(made[3], '.gitignore'), '');
+      await pause(1500);
+      assert.equal(checks, 0, 'remembered, and so is a new folder it ignores');
+
+      writeFileSync(made[2], 'one\n');
+      await waitFor('a check for a file git shows', () => checks === 1);
+      await inner.queue.onIdle();
+      writeFileSync(made[2], 'two\n');
+      await waitFor('and for its next change', () => checks === 2);
+      await inner.queue.onIdle();
+
+      // Too many files to ask about: just check.
+      for (let i = 0; i <= 200; i++) inner.scheduleRefresh(root, path.join(root, `n${i}.testlog`));
+      await waitFor('a check after many changes', () => checks === 3);
+      await inner.queue.onIdle();
+
+      // When git can't be asked, the repo is checked, which shows why.
+      await config.update('path', '/nonexistent/git', vscode.ConfigurationTarget.Global);
+      writeFileSync(made[1], '');
+      await waitFor('the error', () => store.get(root)?.error);
+    } finally {
+      await config.update('path', undefined, vscode.ConfigurationTarget.Global);
+      restore();
+      for (const file of made) rmSync(file, { recursive: true, force: true });
+      writeFileSync(exclude, before);
+      store.refresh(root);
+      await waitFor('the repo as it was', () => store.get(root)?.error === undefined && store.get(root)?.status?.changedFiles === 0);
+    }
+  });
+
+  test('a commit in a linked worktree, kept inside another repo\'s .git, updates the worktree', async ({ store }) => {
+    const main = at('services', 'notification');
+    const linked = at('docs', 'linked-wt');
+    const git = (cwd: string, ...args: string[]) =>
+      execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { cwd, stdio: 'ignore' });
+    rmSync(linked, { recursive: true, force: true });
+    try {
+      git(main, 'worktree', 'add', '-q', '-b', 'linked-wt', linked);
+      // A search asked for while one runs is followed by another, which sees what the first may have missed.
+      await Promise.all([store.discover(), store.discover()]);
+      await waitFor('the worktree', () => store.get(linked)?.status);
+      assert.ok(store.get(linked)!.cheap?.gitDir?.includes(path.join('.git', 'worktrees')));
+      // Searching again keeps what's known of it.
+      (store as unknown as { reindex(): void }).reindex();
+
+      // Staging and committing write only to its git directory, which is in the main repo's.
+      writeFileSync(path.join(linked, 'made-in-worktree.txt'), '');
+      await waitFor('the new file', () => store.get(linked)?.status?.untracked === 1);
+      git(linked, 'add', 'made-in-worktree.txt');
+      await waitFor('the staged file', () => store.get(linked)?.status?.staged === 1);
+      git(linked, 'commit', '-q', '-m', 'In the worktree');
+      await waitFor('the commit', () => store.get(linked)?.status?.changedFiles === 0);
+
+      // It reads the main repo's info/exclude: a file it stops ignoring shows without being touched.
+      const exclude = path.join(main, '.git', 'info', 'exclude');
+      const before = readFileSync(exclude, 'utf8');
+      try {
+        writeFileSync(exclude, `${before}\n*.skipped\n`);
+        writeFileSync(path.join(linked, 'a.skipped'), '');
+        await new Promise(resolve => setTimeout(resolve, 1_500));
+        assert.equal(store.get(linked)!.status!.untracked, 0, 'ignored');
+        writeFileSync(exclude, before);
+        await waitFor('the file no longer ignored', () => store.get(linked)?.status?.untracked === 1);
+      } finally {
+        writeFileSync(exclude, before);
+      }
+    } finally {
+      execFileSync('git', ['worktree', 'remove', '--force', linked], { cwd: main, stdio: 'ignore' });
+      execFileSync('git', ['branch', '-q', '-D', 'linked-wt'], { cwd: main, stdio: 'ignore' });
+      await store.discover();
+      await waitFor('the worktree to go', () => !store.get(linked));
     }
   });
 

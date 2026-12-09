@@ -87,3 +87,9 @@ test('a file replaced by a folder lists the folder with the file\'s change; the 
   assert.deepEqual(entries, [{ name: 'x', isDir: true, change: deleted }]);
   assert.deepEqual(filteredEntries(path.join(root, 'tmp'), [], [{ root, files: [file('tmp/', 'U')] }]), []);
 });
+
+test('filteredEntries lists a repo\'s changed files only in its own folders', () => {
+  const changes = [{ root: p('services', 'api'), files: [file('src/a.ts')] }];
+  assert.deepEqual(filteredEntries(p('services', 'web'), [], changes), [], 'another repo\'s folder');
+  assert.deepEqual(filteredEntries(p('services', 'api'), [], changes).map(e => e.name), ['src']);
+});

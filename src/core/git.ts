@@ -8,12 +8,16 @@ export interface GitOptions {
   input?: string;
   /** Exit codes besides 0 that aren't errors, such as 1 from `check-ignore` when nothing is ignored. */
   okExitCodes?: number[];
+  /** Aborting it stops git and fails the call at once. */
+  signal?: AbortSignal;
 }
 
 export class GitError extends Error {
   constructor(
     message: string,
     readonly stderr: string,
+    /** Stopped for taking longer than its timeout. */
+    readonly timedOut = false,
   ) {
     super(message);
   }
@@ -28,6 +32,9 @@ const GIT_ENV = {
 
 export function runGit(cwd: string, args: string[], options: GitOptions = {}): Promise<string> {
   return new Promise((resolve, reject) => {
+    // Failing right away, rather than when git's output closes: a program git
+    // started, such as ssh waiting for a server, may hold that open long after git is gone.
+    options.signal?.addEventListener('abort', () => reject(new GitError(`git ${args[0]} cancelled`, '')), { once: true });
     const child = execFile(
       options.gitPath || 'git',
       args,
@@ -37,13 +44,14 @@ export function runGit(cwd: string, args: string[], options: GitOptions = {}): P
         timeout: options.timeoutMs ?? 15_000,
         maxBuffer: 64 * 1024 * 1024,
         windowsHide: true,
+        signal: options.signal,
       },
       (error, stdout, stderr) => {
         if (error && typeof error.code === 'number' && options.okExitCodes?.includes(error.code)) {
           resolve(stdout);
         } else if (error) {
           const detail = stderr.trim() || error.message;
-          reject(new GitError(error.killed ? `git ${args[0]} timed out` : detail.split('\n')[0], stderr));
+          reject(new GitError(error.killed ? `git ${args[0]} timed out` : detail.split('\n')[0], stderr, error.killed === true));
         } else {
           resolve(stdout);
         }

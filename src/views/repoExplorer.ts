@@ -1,11 +1,11 @@
-import { existsSync } from 'fs';
+import { existsSync, promises as fs } from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { FILTER_LABELS, describeChange, filteredEntries, matchesFilter, type ExplorerFilter } from '../core/filter';
 import { compactChain } from '../core/compact';
 import { makeNester, nestFiles } from '../core/nesting';
 import type { ExplorerFileNestingTrie } from '../core/vs/explorerFileNestingTrie';
-import { firstPartBelow, isAtOrInside, isInside, repoRelative } from '../core/paths';
+import { firstPartBelow, forgetRemoved, isAtOrInside, isInside, nameLookup, repoRelative } from '../core/paths';
 import type { ChangedFile } from '../core/porcelain';
 import { compareEntries, readSortConfig, type Sortable } from '../core/sort';
 import type { GroupKey } from '../core/state';
@@ -45,6 +45,8 @@ const SUMMARY_SYMBOLS: [GroupKey[], string][] = [
 const FILTER_STATE_KEY = 'multiGitExplorer.explorerFilter';
 const FILTER_ORDER: ExplorerFilter[] = ['changes', 'unpushed', 'behind'];
 const FILTERED_REFRESH_MS = 300;
+/** Folders whose contents changed are drawn again together this long after the first, not once per file. */
+const FOLDER_REFRESH_MS = 150;
 /**
  * A file tree like the built-in Explorer, but with each repo's branch and
  * state written after its name. The built-in Explorer cannot show that text:
@@ -81,6 +83,13 @@ export class RepoExplorerProvider implements vscode.TreeDataProvider<ExplorerNod
   private filters: Set<ExplorerFilter>;
   private treeView?: vscode.TreeView<ExplorerNode>;
   private refreshTimer?: NodeJS.Timeout;
+  /** Folders whose contents changed, waiting to be drawn again. */
+  private readonly changedFolders = new Set<string>();
+  /** Files and folders that were removed, waiting to be forgotten. */
+  private readonly removedPaths = new Set<string>();
+  private folderTimer?: NodeJS.Timeout;
+  /** While filtering: the rows of the folder a compact row ends in, worked out to find where it ends. */
+  private lastFiltered?: { dir: string; rows: ExplorerNode[] };
   private readonly disposables: vscode.Disposable[];
   /** `files.exclude` of each workspace folder, parsed. */
   private readonly excludeRules = new Map<string, ExcludeRules>();
@@ -106,6 +115,7 @@ export class RepoExplorerProvider implements vscode.TreeDataProvider<ExplorerNod
       store.onDidChangeRepos(roots => this.onReposChanged(roots)),
       store.onDidDiscover(() => this.refreshAll()),
       store.onDidChangeFolder(dir => this.onFolderChanged(dir)),
+      store.onDidRemove(fsPath => this.removedPaths.add(fsPath)),
       vscode.workspace.onDidChangeWorkspaceFolders(() => {
         this.updateTitle();
         this.refreshAll();
@@ -138,6 +148,7 @@ export class RepoExplorerProvider implements vscode.TreeDataProvider<ExplorerNod
 
   dispose(): void {
     clearTimeout(this.refreshTimer);
+    clearTimeout(this.folderTimer);
     this._onDidChangeMarks.dispose();
     this.disposables.forEach(d => d.dispose());
   }
@@ -212,7 +223,7 @@ export class RepoExplorerProvider implements vscode.TreeDataProvider<ExplorerNod
     const folders = localFolders();
     if (!node && folders.length !== 1) {
       const nodes = folders.map(f => this.dirNode(f.uri));
-      return this.filtering ? nodes.filter(n => this.matchingRepos().some(r => isAtOrInside(r.root, n.uri.fsPath))) : nodes;
+      return this.filtering ? nodes.filter(n => this.leadsToMatch(n.uri.fsPath)) : nodes;
     }
     if (node?.isDir && !node.change && (await this.updateChain(node))) {
       // The row's name changed, so have VS Code ask for it again.
@@ -231,7 +242,10 @@ export class RepoExplorerProvider implements vscode.TreeDataProvider<ExplorerNod
         .filter(child => !(child.isDir && excluded.has(path.basename(child.uri.fsPath))))
         .map(child => ({ ...child, change: node.change }));
     }
-    return await this.filteredChildren(uri);
+    // Finding where a compact row ends lists its last folder, which is this one.
+    const listed = this.lastFiltered;
+    this.lastFiltered = undefined;
+    return listed?.dir === uri.fsPath ? listed.rows : await this.filteredChildren(uri);
   }
 
   /** The folder new files go into: the selected folder, or the folder of the selected file. */
@@ -388,6 +402,7 @@ export class RepoExplorerProvider implements vscode.TreeDataProvider<ExplorerNod
   /** While filtering: the only folder a folder lists, if that's all it lists. Untracked folders end a chain. */
   private async onlyFilteredChildFolder(dir: string): Promise<string | undefined> {
     const children = await this.filteredChildren(vscode.Uri.file(dir));
+    this.lastFiltered = { dir, rows: children };
     return children.length === 1 && children[0].isDir && !children[0].change ? children[0].uri.fsPath : undefined;
   }
 
@@ -525,24 +540,38 @@ export class RepoExplorerProvider implements vscode.TreeDataProvider<ExplorerNod
     return this.store.all().filter(r => this.matches(r));
   }
 
+  /** Whether a folder is a repo that matches the filter, or has one below it. */
+  private leadsToMatch(fsPath: string): boolean {
+    const repo = this.store.get(fsPath);
+    return (repo !== undefined && this.matches(repo)) || this.store.reposUnder(fsPath).some(r => this.matches(r));
+  }
+
   /** Whether a repo's changed files are listed under it while filtering. */
   private showsFilesOf(repo: RepoEntry): boolean {
     return this.filters.has('changes') && (repo.status?.changedFiles ?? 0) > 0;
   }
 
   private async filteredChildren(uri: vscode.Uri): Promise<ExplorerNode[]> {
-    const matching = this.matchingRepos();
-    const changes = matching.filter(r => this.showsFilesOf(r)).map(r => ({ root: r.root, files: r.status!.files }));
+    const dir = uri.fsPath;
+    // Only the repos below the folder, found by a binary search, and the repos
+    // it's in, found by walking up, rather than every repo for every folder.
+    const below = this.store.reposUnder(dir).filter(r => this.matches(r)).map(r => r.root);
+    const changes: { root: string; files: readonly ChangedFile[] }[] = [];
+    for (let at = dir; ; at = path.dirname(at)) {
+      const repo = this.store.get(at);
+      // Outermost first, as the repos were found.
+      if (repo && this.showsFilesOf(repo)) changes.unshift({ root: repo.root, files: repo.status!.files });
+      if (path.dirname(at) === at) break;
+    }
     // Changed files come straight from git, so leave out what the unfiltered
     // tree hides (files.exclude) and the folders that are never searched.
     const excluded = this.excludedNames();
-    const entries = filteredEntries(uri.fsPath, matching.map(r => r.root), changes).filter(
-      entry => !(entry.isDir && excluded.has(entry.name)),
-    );
-    if (existsSync(path.join(uri.fsPath, '.gitignore'))) await this.loadIgnoreFile(uri.fsPath);
-    else this.forgetIgnoreFile(uri.fsPath);
-    // A deleted file is listed too, so siblings for `when` clauses come from the disk.
-    const visible = this.visibleEntries(uri.fsPath, entries, name => existsSync(path.join(uri.fsPath, name)));
+    const entries = filteredEntries(dir, below, changes).filter(entry => !(entry.isDir && excluded.has(entry.name)));
+    // A deleted file is listed too, so siblings for `when` clauses come from the disk: read once, a folder that's gone has none.
+    const onDisk = nameLookup(await fs.readdir(dir).catch(() => []), process.platform !== 'linux');
+    if (onDisk('.gitignore')) await this.loadIgnoreFile(dir);
+    else this.forgetIgnoreFile(dir);
+    const visible = this.visibleEntries(dir, entries, onDisk);
     return (await this.sorted(uri.fsPath, visible))
       .map(entry => {
         const child = vscode.Uri.joinPath(uri, entry.name);
@@ -881,18 +910,57 @@ export class RepoExplorerProvider implements vscode.TreeDataProvider<ExplorerNod
     if (changed.size) this._onDidChangeTreeData.fire([...changed]);
   }
 
+  /**
+   * A build or an install makes and removes files by the thousand, so the
+   * folders are collected and drawn again together, each once.
+   */
   private onFolderChanged(dir: string): void {
-    if (this.filtering) return;
-    const chained = this.chainMember.get(dir);
-    if (chained) {
-      // What's in the folder may lengthen or break the chain.
-      void this.updateChain(chained).then(() => this._onDidChangeTreeData.fire(chained));
+    // While filtering, the rows come from git, not from the folders; what was removed is still forgotten.
+    if (!this.filtering) this.changedFolders.add(dir);
+    this.folderTimer ??= setTimeout(() => this.redrawChangedFolders(), FOLDER_REFRESH_MS);
+  }
+
+  /**
+   * Drops what's remembered of files and folders that were removed, which
+   * otherwise adds up over a long session of builds and installs.
+   */
+  private forgetRemovedPaths(): void {
+    // Saving through a temporary file, and switching branches, remove a path and make it again at once.
+    for (const removed of this.removedPaths) if (existsSync(removed)) this.removedPaths.delete(removed);
+    if (this.removedPaths.size === 0) return;
+    const kept: (Map<string, unknown> | Set<string>)[] = [
+      this.dirNodes,
+      this.chainMember,
+      this.visibility,
+      this.entryTypes,
+      this.shownExcluded,
+      this.nestParents,
+      this.nestParentOf,
+      this.nestOpen,
+      this.autoScanned,
+    ];
+    for (const paths of kept) forgetRemoved(paths, this.removedPaths);
+    this.removedPaths.clear();
+  }
+
+  private redrawChangedFolders(): void {
+    this.folderTimer = undefined;
+    this.forgetRemovedPaths();
+    const dirs = [...this.changedFolders];
+    this.changedFolders.clear();
+    // A change at the top level draws the whole tree again, which covers the rest.
+    if (dirs.some(isWorkspaceFolder)) {
+      this._onDidChangeTreeData.fire(undefined);
       return;
     }
-    const node = this.dirNodes.get(dir);
-    const isTopLevel = isWorkspaceFolder(dir);
-    if (node && !isTopLevel) this._onDidChangeTreeData.fire(node);
-    else if (isTopLevel) this._onDidChangeTreeData.fire(undefined);
+    const rows = new Set<ExplorerNode>();
+    for (const dir of dirs) {
+      const chained = this.chainMember.get(dir);
+      // What's in the folder may lengthen or break the chain.
+      if (chained) void this.updateChain(chained).then(() => this._onDidChangeTreeData.fire(chained));
+      else if (this.dirNodes.has(dir)) rows.add(this.dirNodes.get(dir)!);
+    }
+    if (rows.size) this._onDidChangeTreeData.fire([...rows]);
   }
 
   private updateMessage(): void {

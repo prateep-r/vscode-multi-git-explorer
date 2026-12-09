@@ -43,3 +43,34 @@ test('the undo stack moves operations between done and undone', () => {
 test('labels for pasting several files', () => {
   assert.equal(undoLabel('paste', ['a', 'b']), 'Paste 2 files');
 });
+
+test('the undo stack forgets its oldest operations past its limits', () => {
+  const few = new UndoStack<string>(2, 100);
+  few.record('a');
+  few.record('b');
+  few.record('c');
+  assert.deepEqual([few.takeUndo(), few.takeUndo(), few.takeUndo()], ['c', 'b', undefined], 'at most two operations');
+
+  const small = new UndoStack<string>(10, 100);
+  small.record('big', 60);
+  small.record('rename');
+  small.record('bigger', 70);
+  assert.deepEqual([small.takeUndo(), small.takeUndo(), small.takeUndo()], ['bigger', 'rename', undefined], 'the oldest go until what is held fits');
+
+  const undone = new UndoStack<string>(10, 100);
+  undone.record('first', 60);
+  undone.undoneOp(undone.takeUndo()!);
+  undone.record('second', 60);
+  assert.equal(undone.takeUndo(), 'second', 'what was undone is cleared by a new operation, and no longer counts');
+
+  const failed = new UndoStack<string>(10, 100);
+  failed.record('could not be undone', 60);
+  failed.forget(failed.takeUndo()!);
+  failed.record('next', 60);
+  assert.equal(failed.takeUndo(), 'next', 'an operation that was dropped no longer counts');
+
+  const huge = new UndoStack<string>(10, 100);
+  huge.record('too much', 101);
+  assert.equal(huge.canUndo, false, 'an operation over the limit by itself can\'t be undone');
+  assert.equal(new UndoStack<string>().canUndo, false);
+});

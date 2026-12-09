@@ -1,10 +1,16 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { clampSetting } from './core/pacing';
 
 /** The git executable from VS Code's `git.path` setting, or undefined to use the one on PATH. */
 export function gitPath(): string | undefined {
   const value = vscode.workspace.getConfiguration('git').get<string | string[]>('path');
   return (Array.isArray(value) ? value[0] : value) || undefined;
+}
+
+/** `multiGitExplorer.maxConcurrency`: how many git processes may run at once. */
+export function maxConcurrency(): number {
+  return Math.floor(clampSetting(vscode.workspace.getConfiguration('multiGitExplorer').get('maxConcurrency'), 1, 32, 6));
 }
 
 /** Workspace folders on the local disk. Remote and virtual folders aren't supported. */

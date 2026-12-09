@@ -130,5 +130,9 @@ export function registerUndoTests(): void {
           ['sub', true, undefined],
         ],
       );
+      // Deleting many files at once keeps them only until they hold too much together.
+      writeFileSync(path.join(dir, 'b.txt'), 'b\n');
+      const few = await snapshotForUndo(['a.txt', 'b.txt'].map(name => ({ uri: vscode.Uri.file(path.join(dir, name)), isDir: false })), 3);
+      assert.deepEqual(few.map(k => path.basename(k.path)), ['a.txt']);
     }));
 }

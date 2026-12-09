@@ -1,6 +1,6 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { confirmsUndo, UndoStack, type FileOpKind } from './core/undo';
+import { confirmsUndo, MAX_UNDO_BYTES, UndoStack, type FileOpKind } from './core/undo';
 
 /** Files up to this size are kept for undoing a delete, as in the built-in Explorer (MAX_UNDO_FILE_SIZE). */
 export const MAX_UNDO_FILE_SIZE = 5_000_000;
@@ -26,7 +26,8 @@ export class FileUndo {
   }
 
   record(op: FileOp): void {
-    this.stack.record(op);
+    const bytes = op.kind === 'delete' ? op.deleted.reduce((sum, d) => sum + (d.content?.byteLength ?? 0), 0) : 0;
+    this.stack.record(op, bytes);
     this.updateContext();
   }
 
@@ -50,6 +51,7 @@ export class FileUndo {
   }
 
   private async run(op: FileOp, direction: 'undo' | 'redo'): Promise<void> {
+    let kept = false;
     try {
       if (!(await this.matchesDisk(op, direction))) {
         void vscode.window.showErrorMessage(`Couldn't ${direction} '${op.label}', as the files have changed since.`);
@@ -58,10 +60,13 @@ export class FileUndo {
       await (direction === 'undo' ? this.applyUndo(op) : this.applyRedo(op));
       if (direction === 'undo') this.stack.undoneOp(op);
       else this.stack.redoneOp(op);
+      kept = true;
     } catch (error) {
       // VS Code's file system API and our own checks fail only with Errors.
       void vscode.window.showErrorMessage(`Couldn't ${direction} '${op.label}': ${(error as Error).message}`);
     } finally {
+      // It's on neither stack now, and the files it kept would still count against the limit.
+      if (!kept) this.stack.forget(op);
       this.updateContext();
     }
   }
@@ -157,9 +162,17 @@ export class FileUndo {
   }
 }
 
-/** What a delete keeps for undoing it: files up to 5 MB with their contents, folders as empty folders. */
-export async function snapshotForUndo(items: readonly { uri: vscode.Uri; isDir: boolean }[]): Promise<{ path: string; isDir: boolean; content?: Uint8Array }[]> {
+/**
+ * What a delete keeps for undoing it: files up to 5 MB with their contents,
+ * folders as empty folders. Once the files kept hold `maxBytes` together, the
+ * rest aren't kept, so deleting many files at once doesn't read them all into memory.
+ */
+export async function snapshotForUndo(
+  items: readonly { uri: vscode.Uri; isDir: boolean }[],
+  maxBytes = MAX_UNDO_BYTES,
+): Promise<{ path: string; isDir: boolean; content?: Uint8Array }[]> {
   const kept: { path: string; isDir: boolean; content?: Uint8Array }[] = [];
+  let held = 0;
   for (const item of items) {
     if (item.isDir) {
       kept.push({ path: item.uri.fsPath, isDir: true });
@@ -167,7 +180,9 @@ export async function snapshotForUndo(items: readonly { uri: vscode.Uri; isDir: 
     }
     try {
       const stat = await vscode.workspace.fs.stat(item.uri);
-      if (stat.size <= MAX_UNDO_FILE_SIZE) kept.push({ path: item.uri.fsPath, isDir: false, content: await vscode.workspace.fs.readFile(item.uri) });
+      if (stat.size > MAX_UNDO_FILE_SIZE || held + stat.size > maxBytes) continue;
+      held += stat.size;
+      kept.push({ path: item.uri.fsPath, isDir: false, content: await vscode.workspace.fs.readFile(item.uri) });
     } catch {
       // Gone already, so there's nothing to keep.
     }

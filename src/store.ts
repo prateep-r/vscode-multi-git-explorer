@@ -1,12 +1,15 @@
+import { promises as fs } from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { discoverRepos } from './core/discovery';
-import { readStatus } from './core/git';
+import { checkIgnore, readStatus, type GitError } from './core/git';
 import { readCheapState, readFingerprint, type CheapState } from './core/gitDir';
-import { isInside, withSep } from './core/paths';
-import { gitPath, localFolders } from './workspace';
+import { IgnoreMemo } from './core/ignoreMemo';
+import { firstPartBelow, isInside, underOpenedFolder, withSep } from './core/paths';
+import { AdaptiveLimit, ChangePacer, clampSetting, viewSignature, type PacingOptions } from './core/pacing';
+import { gitPath, localFolders, maxConcurrency } from './workspace';
 import type { ChangedFile, StatusSummary } from './core/porcelain';
-import { Priority, TaskQueue, runPool } from './core/queue';
+import { Limiter, Priority, TaskQueue, runPool } from './core/queue';
 import { describeRepo, type RepoView } from './core/state';
 
 export interface RepoEntry {
@@ -22,11 +25,14 @@ export interface RepoEntry {
   fingerprint?: string;
   /** True once a status check has been asked for since the last change. */
   requested: boolean;
+  /** What the rows showed after the last check (see `viewSignature`), to tell whether a check changed anything. */
+  signature?: string;
+  /** The next check tells the views even if it changes nothing, as the user asked for it. */
+  announce: boolean;
   view: RepoView;
 }
 
 const CHEAP_READ_CONCURRENCY = 32;
-const CHANGE_DEBOUNCE_MS = 400;
 /** How long to wait after folders appear or go away before searching for repos again. */
 const DISCOVER_DEBOUNCE_MS = 500;
 const EMIT_BATCH_MS = 100;
@@ -46,8 +52,16 @@ export const LARGE_WORKSPACE_REPOS = 100;
 export const STARTUP_PAUSE_MS = 5_000;
 /** How often the background refresh checks every repo of a large workspace, to catch what the file watcher missed. */
 const FULL_REFRESH_MS = 30 * 60_000;
+/** The longest `backgroundRefreshMinutes`: a day. A timer of more than 24.8 days fires at once, over and over. */
+const MAX_BACKGROUND_MINUTES = 24 * 60;
 /** Files inside .git whose changes affect what we show. */
-const RELEVANT_GIT_FILES = /^(HEAD|index|FETCH_HEAD|MERGE_HEAD|CHERRY_PICK_HEAD|REVERT_HEAD|ORIG_HEAD|config|packed-refs|refs|logs|rebase-merge|rebase-apply)$/;
+const RELEVANT_GIT_FILES = /^(HEAD|index|FETCH_HEAD|MERGE_HEAD|CHERRY_PICK_HEAD|REVERT_HEAD|ORIG_HEAD|config|packed-refs|refs|logs|rebase-merge|rebase-apply|info)$/;
+/** Changed files remembered per repo between checks, to ask git which it ignores; with more, the repo is just checked. */
+const MAX_CHANGED_PATHS = 200;
+/** How many `git check-ignore` run at once, beside the status checks: a build writes to many repos together. */
+const IGNORE_CHECK_CONCURRENCY = 2;
+/** Stands among a repo's changed files for a change that always needs a check, such as one inside `.git`. */
+const MUST_CHECK = '';
 
 function config() {
   return vscode.workspace.getConfiguration('multiGitExplorer');
@@ -67,8 +81,20 @@ export class RepoStore implements vscode.Disposable {
   private scanned = new Set<string>();
   /** Folders past the depth limit that the user scanned, searched again on every discovery. */
   private readonly userScans = new Set<string>();
-  private readonly queue = new TaskQueue(config().get('maxConcurrency', 6));
+  /** How many git processes run at once: `maxConcurrency`, or fewer while checks time out. */
+  private readonly limit = new AdaptiveLimit(maxConcurrency());
+  private readonly queue = new TaskQueue(this.limit.limit);
+  /** When each repo is checked after its files change, and which are left alone after timing out. */
+  private readonly pacer: ChangePacer;
   private readonly debounce = new Map<string, NodeJS.Timeout>();
+  /** The files that changed in each repo since its last check, or MUST_CHECK. */
+  private readonly changedPaths = new Map<string, Set<string>>();
+  /** Which files of each repo git ignores, as far as asked. */
+  private readonly ignoreMemos = new Map<string, IgnoreMemo>();
+  /** Git directories that aren't `.git` in their repo (linked worktrees, submodules), to their repo. */
+  private readonly linkedGitDirs = new Map<string, string>();
+  /** Each workspace folder's real path, with the path it was opened by (see `underOpenedFolder`). */
+  private realFolders: (readonly [string, string])[] = [];
   private pendingChanged = new Set<string>();
   private emitTimer?: NodeJS.Timeout;
   private discoverTimer?: NodeJS.Timeout;
@@ -79,6 +105,11 @@ export class RepoStore implements vscode.Disposable {
   private startupTimer?: NodeJS.Timeout;
   private discovered = false;
   private discovering?: Promise<void>;
+  /** The search that's running, or the next, tells the views even if it finds nothing new. */
+  private announceDiscover = false;
+  /** A search was asked for while one ran, which may have read the folders and settings before they changed. */
+  private discoverAgain = false;
+  private readonly ignoreChecks = new Limiter(IGNORE_CHECK_CONCURRENCY);
   private readonly disposables: vscode.Disposable[] = [];
 
   private readonly _onDidChangeRepos = new vscode.EventEmitter<string[]>();
@@ -93,7 +124,16 @@ export class RepoStore implements vscode.Disposable {
   /** Fires with a folder whose direct contents changed (file added or removed). */
   readonly onDidChangeFolder = this._onDidChangeFolder.event;
 
-  constructor(private readonly log: vscode.OutputChannel) {
+  private readonly _onDidRemove = new vscode.EventEmitter<string>();
+  /** Fires with a file or folder that was removed, so what's remembered of it can be dropped. */
+  readonly onDidRemove = this._onDidRemove.event;
+
+  /** `options` are for tests: how long `git status` may take, and the pacing of checks. */
+  constructor(
+    private readonly log: vscode.OutputChannel,
+    private readonly options: { statusTimeoutMs?: number; pacing?: PacingOptions } = {},
+  ) {
+    this.pacer = new ChangePacer(options.pacing);
     const watcher = vscode.workspace.createFileSystemWatcher('**/*');
     this.disposables.push(
       watcher,
@@ -101,11 +141,12 @@ export class RepoStore implements vscode.Disposable {
       watcher.onDidCreate(uri => this.onFileEvent(uri, 'create')),
       watcher.onDidDelete(uri => this.onFileEvent(uri, 'delete')),
       vscode.window.onDidChangeWindowState(state => this.onWindowState(state)),
-      vscode.workspace.onDidChangeWorkspaceFolders(() => this.discover()),
+      vscode.workspace.onDidChangeWorkspaceFolders(() => this.discover(true)),
       vscode.workspace.onDidChangeConfiguration(e => this.onConfigChange(e)),
       this._onDidChangeRepos,
       this._onDidDiscover,
       this._onDidChangeFolder,
+      this._onDidRemove,
     );
     this.startBackgroundRefresh();
   }
@@ -169,17 +210,32 @@ export class RepoStore implements vscode.Disposable {
 
   // ---- Discovery ----------------------------------------------------------
 
-  /** Searches all workspace folders for repos. */
-  discover(): Promise<void> {
-    if (!this.discovering) {
-      this.discovering = this.doDiscover().finally(() => (this.discovering = undefined));
-    }
+  /**
+   * Searches all workspace folders for repos. The views are told when the
+   * repos or the searched folders changed, or always with `announce`, as
+   * when the user asks or a setting changed what the rows say. A search
+   * that finds what was there before, such as one set off by a new file in a
+   * folder outside any repo, draws nothing again.
+   */
+  discover(announce = false): Promise<void> {
+    this.announceDiscover ||= announce;
+    if (this.discovering) this.discoverAgain = true;
+    else this.discovering = this.discoverUntilSettled().finally(() => (this.discovering = undefined));
     return this.discovering;
+  }
+
+  private async discoverUntilSettled(): Promise<void> {
+    do {
+      this.discoverAgain = false;
+      await this.doDiscover();
+    } while (this.discoverAgain);
   }
 
   private async doDiscover(): Promise<void> {
     const roots = localFolders().map(f => f.uri.fsPath);
     const started = Date.now();
+    // A folder that's gone has no other path.
+    this.realFolders = await Promise.all(roots.map(async root => [await fs.realpath(root).catch(() => root), root] as const));
     // Folders scanned by hand stay scanned, as long as they're still in the workspace.
     const scans = [...this.userScans].filter(dir => roots.some(root => isInside(dir, root)));
     const [result, scanned] = await Promise.all([
@@ -190,8 +246,17 @@ export class RepoStore implements vscode.Disposable {
     result.scannedDirs.push(...scanned.scannedDirs);
 
     const found = new Set(result.repos.map(r => r.root));
+    let changed = false;
     for (const root of this.repos.keys()) {
-      if (!found.has(root)) this.repos.delete(root);
+      if (found.has(root)) continue;
+      this.repos.delete(root);
+      this.pacer.forget(root);
+      this.ignoreMemos.delete(root);
+      // Its files that changed wait for a check that isn't coming.
+      clearTimeout(this.debounce.get(root));
+      this.debounce.delete(root);
+      this.changedPaths.delete(root);
+      changed = true;
     }
     const added: RepoEntry[] = [];
     for (const repo of result.repos) {
@@ -201,14 +266,18 @@ export class RepoStore implements vscode.Disposable {
         added.push(entry);
       }
     }
-    this.scanned = new Set(result.scannedDirs);
-    this.reindex();
+    const searched = new Set(result.scannedDirs);
+    changed ||= added.length > 0 || searched.size !== this.scanned.size || result.scannedDirs.some(dir => !this.scanned.has(dir));
+    this.scanned = searched;
+    if (changed) this.reindex();
     this.log.appendLine(
       `Found ${this.repos.size} repos in ${result.scannedDirs.length} folders (${Date.now() - started} ms)`,
     );
 
     await this.readCheapStates(added);
-    this._onDidDiscover.fire();
+    const announce = this.announceDiscover || !this.discovered;
+    this.announceDiscover = false;
+    if (changed || announce) this._onDidDiscover.fire();
     // Only repos still here: another search may have dropped some meanwhile.
     const checkAdded = () => {
       for (const entry of added) if (this.repos.get(entry.root) === entry) this.requestStatus(entry, Priority.Background);
@@ -245,6 +314,7 @@ export class RepoStore implements vscode.Disposable {
       name: path.basename(root),
       isSubmodule,
       requested: false,
+      announce: false,
       view: undefined!,
     };
     entry.view = this.describe(entry);
@@ -253,6 +323,7 @@ export class RepoStore implements vscode.Disposable {
 
   private reindex(): void {
     this.sortedRoots = [...this.repos.keys()].sort();
+    for (const [gitDir, root] of this.linkedGitDirs) if (!this.repos.has(root)) this.linkedGitDirs.delete(gitDir);
     void vscode.commands.executeCommand(
       'setContext',
       'multiGitExplorer.repoPaths',
@@ -263,8 +334,15 @@ export class RepoStore implements vscode.Disposable {
   private async readCheapStates(entries: RepoEntry[]): Promise<void> {
     await runPool(entries, CHEAP_READ_CONCURRENCY, async entry => {
       entry.cheap = await readCheapState(entry.root);
+      this.noteGitDir(entry);
       entry.view = this.describe(entry);
     });
+  }
+
+  /** Remembers where a linked worktree or a submodule keeps its git directory, so changes there reach it. */
+  private noteGitDir(entry: RepoEntry): void {
+    // git gives a worktree's as a real path; the watcher reports files under the folders as opened.
+    if (entry.cheap?.gitDir) this.linkedGitDirs.set(underOpenedFolder(entry.cheap.gitDir, this.realFolders), entry.root);
   }
 
   // ---- Refreshing ---------------------------------------------------------
@@ -281,11 +359,16 @@ export class RepoStore implements vscode.Disposable {
     this.queue.enqueue(entry.root, priority, () => this.check(entry));
   }
 
-  /** Re-reads a repo, even if nothing seems to have changed. */
-  refresh(root: string, priority: number = Priority.User): void {
+  /**
+   * Re-reads a repo, even if nothing seems to have changed. With `announce`
+   * the views are told when it's done even if it's as it was; without, as for
+   * the checks the store starts by itself, only if something changed.
+   */
+  refresh(root: string, priority: number = Priority.User, announce = true): void {
     const entry = this.repos.get(root);
     if (!entry) return;
     entry.requested = true;
+    entry.announce ||= announce;
     this.queue.enqueue(root, priority, () => this.check(entry));
   }
 
@@ -296,14 +379,24 @@ export class RepoStore implements vscode.Disposable {
    */
   async checkUnchecked(entries: readonly RepoEntry[]): Promise<void> {
     const unchecked = entries.filter(entry => !entry.status && entry.error === undefined);
-    await runPool(unchecked, config().get('maxConcurrency', 6), entry => this.check(entry));
+    await runPool(unchecked, this.limit.limit, entry => this.check(entry));
   }
 
+  /**
+   * Re-reads every repo. When the user asked (`Priority.User`), each repo's
+   * rows are drawn again; otherwise only those of repos that changed, and
+   * repos whose last check timed out are left until they've rested.
+   */
   refreshAll(priority: number = Priority.Background): void {
-    this.lastFullRefresh = Date.now();
+    const now = Date.now();
+    this.lastFullRefresh = now;
+    const byUser = priority === Priority.User;
+    // What git ignores may have changed where no watcher looks, such as the user's global excludes file.
+    if (byUser) this.ignoreMemos.clear();
     const active = this.activeRepo();
     for (const root of this.repos.keys()) {
-      this.refresh(root, root === active?.root ? Priority.Active : priority);
+      if (!byUser && this.pacer.isResting(root, now)) continue;
+      this.refresh(root, root === active?.root ? Priority.Active : priority, byUser);
     }
   }
 
@@ -313,15 +406,17 @@ export class RepoStore implements vscode.Disposable {
    * reads a few files per repo and starts no process, so it suits large
    * workspaces, where `refreshAll` would start a git process for every repo.
    * The working tree isn't looked at: the file watcher reports changes there.
-   * Repos not checked yet are left to the check that's coming.
+   * Repos not checked yet are left to the check that's coming, and repos
+   * whose last check timed out until they've rested.
    */
   async refreshChanged(): Promise<void> {
+    const now = Date.now();
     const active = this.activeRepo();
-    if (active) this.refresh(active.root, Priority.Active);
+    if (active && !this.pacer.isResting(active.root, now)) this.refresh(active.root, Priority.Active, false);
     await runPool(this.all(), CHEAP_READ_CONCURRENCY, async entry => {
-      if (entry === active || (!entry.status && entry.error === undefined)) return;
+      if (entry === active || (!entry.status && entry.error === undefined) || this.pacer.isResting(entry.root, now)) return;
       if (entry.error !== undefined || (await readFingerprint(entry.root)) !== entry.fingerprint) {
-        this.refresh(entry.root, Priority.Background);
+        this.refresh(entry.root, Priority.Background, false);
       }
     });
   }
@@ -339,32 +434,52 @@ export class RepoStore implements vscode.Disposable {
 
   private async check(entry: RepoEntry): Promise<void> {
     const { root } = entry;
+    // Taken before git runs, so a check asked for while it runs is announced by the one after.
+    const announce = entry.announce;
+    entry.announce = false;
     // Read before git runs, so a change made while it runs is seen next time.
     entry.fingerprint = await readFingerprint(root);
+    const started = Date.now();
+    let timedOut = false;
     try {
       const [cheap, status] = await Promise.all([
         readCheapState(root),
-        readStatus(root, config().get('countUntracked', true), { gitPath: gitPath() }),
+        readStatus(root, config().get('countUntracked', true), { gitPath: gitPath(), timeoutMs: this.options.statusTimeoutMs }),
       ]);
       entry.cheap = cheap;
+      this.noteGitDir(entry);
       entry.status = status;
       entry.changes = new Map(status.files.map(file => [file.path, file]));
       entry.error = undefined;
+      this.queue.setConcurrency(this.limit.succeeded());
     } catch (error) {
       // readStatus fails only with a GitError.
-      entry.error = (error as Error).message;
+      entry.error = (error as GitError).message;
+      timedOut = (error as GitError).timedOut;
       // It reads .git by hand and never fails. Without .git, the repo is gone;
       // the watcher may report only the files inside .git going away.
       entry.cheap = await readCheapState(root);
       if (!entry.cheap) this.scheduleDiscover();
       this.log.appendLine(`${root}: ${entry.error}`);
     }
+    const ended = Date.now();
+    // Not for a repo that went away while git ran, which would be remembered for good.
+    const failures = this.repos.get(root) === entry ? this.pacer.finished(root, ended, ended - started, timedOut) : 0;
+    // git that slow is short of disk or processor, and more of it at once only makes that worse.
+    // A repo that times out every time counts once, or one huge repo would have all the others checked one at a time.
+    if (failures === 1) this.queue.setConcurrency(this.limit.timedOut());
     entry.view = this.describe(entry);
+    // Most checks find the repo as it was, and drawing its rows again, and those
+    // of the folders above it, has VS Code list every open folder below them.
+    const signature = viewSignature(entry.view, entry.error, entry.cheap?.lastFetch, entry.status?.branch.upstream, entry.status?.branch.oid, entry.status?.files ?? []);
+    const changed = signature !== entry.signature;
+    entry.signature = signature;
+    if (!changed && !announce) return;
     this.markChanged(root);
     // The repo a submodule is in lists it as changed when it has new commits or changes,
     // which neither the watcher (it reports a file to its innermost repo) nor the parent's .git shows.
     const parent = entry.isSubmodule ? this.repoContaining(path.dirname(root)) : undefined;
-    if (parent) this.refresh(parent.root, Priority.Background);
+    if (parent) this.refresh(parent.root, Priority.Background, false);
   }
 
   private describe(entry: RepoEntry): RepoView {
@@ -387,15 +502,64 @@ export class RepoStore implements vscode.Disposable {
     }, EMIT_BATCH_MS);
   }
 
-  private scheduleRefresh(root: string): void {
+  /**
+   * Checks a repo whose files changed, once they've been quiet for a moment
+   * or have kept changing for a while, and no sooner than the pacer allows
+   * after the last check (see `ChangePacer`). `fsPath` is the file that
+   * changed: when git ignores every file that changed, as with logs and a
+   * build's output, there's nothing new to find and the check is skipped.
+   * Without it, as for a change inside `.git`, the repo is always checked.
+   */
+  private scheduleRefresh(root: string, fsPath: string = MUST_CHECK): void {
+    let paths = this.changedPaths.get(root);
+    if (!paths) this.changedPaths.set(root, (paths = new Set()));
+    paths.add(paths.size < MAX_CHANGED_PATHS ? fsPath : MUST_CHECK);
+    this.armRefresh(root);
+  }
+
+  private armRefresh(root: string): void {
     clearTimeout(this.debounce.get(root));
     this.debounce.set(
       root,
       setTimeout(() => {
         this.debounce.delete(root);
-        this.refresh(root, Priority.Active);
-      }, CHANGE_DEBOUNCE_MS),
+        // A check that timed out since this was set: wait until the repo has rested.
+        if (this.pacer.isResting(root, Date.now())) {
+          this.armRefresh(root);
+          return;
+        }
+        // Set whenever the timer is, by scheduleRefresh.
+        const paths = this.changedPaths.get(root)!;
+        this.changedPaths.delete(root);
+        this.pacer.started(root);
+        void this.onlyIgnored(root, paths).then(ignored => {
+          if (!ignored) this.refresh(root, Priority.Active, false);
+        });
+      }, this.pacer.delay(root, Date.now())),
     );
+  }
+
+  /**
+   * Whether git ignores every one of a repo's changed files. Files not asked
+   * about before are asked about with one `git check-ignore`, which reads no
+   * working tree and is far cheaper than the status check it saves. Files
+   * that were added to git although a pattern matches them aren't ignored.
+   */
+  private async onlyIgnored(root: string, paths: ReadonlySet<string>): Promise<boolean> {
+    if (paths.has(MUST_CHECK)) return false;
+    let memo = this.ignoreMemos.get(root);
+    if (!memo) this.ignoreMemos.set(root, (memo = new IgnoreMemo()));
+    const known = memo;
+    if ([...paths].some(p => known.get(p) === false)) return false;
+    const unknown = known.unknown(paths);
+    if (unknown.length) {
+      try {
+        known.learn(unknown, await this.ignoreChecks.run(() => checkIgnore(root, unknown, { gitPath: gitPath() })));
+      } catch {
+        return false;
+      }
+    }
+    return [...paths].every(p => known.get(p));
   }
 
   // ---- Events ---------------------------------------------------------------
@@ -407,14 +571,36 @@ export class RepoStore implements vscode.Disposable {
     const gitIndex = fsPath.indexOf(marker);
 
     if (gitIndex >= 0) {
-      const root = fsPath.slice(0, gitIndex);
-      const inside = fsPath.slice(gitIndex + marker.length).split(path.sep)[0];
-      if (this.repos.has(root) && RELEVANT_GIT_FILES.test(inside)) this.scheduleRefresh(root);
+      // A linked worktree and a submodule keep theirs inside another repo's `.git`
+      // (`.git/worktrees/name`, `.git/modules/name`): a commit there is theirs, not that repo's.
+      let root = fsPath.slice(0, gitIndex);
+      let gitDir = path.join(root, '.git');
+      for (let dir = path.dirname(fsPath); dir.length > gitDir.length; dir = path.dirname(dir)) {
+        const linked = this.linkedGitDirs.get(dir);
+        if (!linked) continue;
+        [root, gitDir] = [linked, dir];
+        break;
+      }
+      const inside = firstPartBelow(fsPath, gitDir);
+      if (this.repos.has(root) && RELEVANT_GIT_FILES.test(inside)) {
+        // What git ignores may be different now: `info/exclude` says so, and a file added to the index no longer is.
+        this.ignoreMemos.delete(root);
+        this.scheduleRefresh(root);
+        // Linked worktrees read the repo's `info/exclude` and `config` too.
+        if (inside === 'info' || inside === 'config') {
+          for (const [linkedDir, linkedRoot] of this.linkedGitDirs) {
+            if (!isInside(linkedDir, gitDir)) continue;
+            this.ignoreMemos.delete(linkedRoot);
+            this.scheduleRefresh(linkedRoot);
+          }
+        }
+      }
       return;
     }
 
     if (kind !== 'change') {
       const parent = path.dirname(fsPath);
+      if (kind === 'delete') this._onDidRemove.fire(fsPath);
       this._onDidChangeFolder.fire(parent);
       // A new or removed .git folder means a repo appeared or went away.
       if (path.basename(fsPath) === '.git' && (this.scanned.has(parent) || this.repos.has(parent))) {
@@ -430,7 +616,9 @@ export class RepoStore implements vscode.Disposable {
       }
     }
     const repo = this.repoContaining(fsPath);
-    if (repo) this.scheduleRefresh(repo.root);
+    if (!repo) return;
+    if (path.basename(fsPath) === '.gitignore') this.ignoreMemos.delete(repo.root);
+    this.scheduleRefresh(repo.root, fsPath);
   }
 
   private scheduleDiscover(): void {
@@ -455,10 +643,11 @@ export class RepoStore implements vscode.Disposable {
 
   private onConfigChange(e: vscode.ConfigurationChangeEvent): void {
     if (e.affectsConfiguration('multiGitExplorer.maxConcurrency')) {
-      this.queue.setConcurrency(config().get('maxConcurrency', 6));
+      this.limit.setMax(maxConcurrency());
+      this.queue.setConcurrency(this.limit.limit);
     }
     if (e.affectsConfiguration('multiGitExplorer.scanDepth') || e.affectsConfiguration('multiGitExplorer.exclude')) {
-      void this.discover();
+      void this.discover(true);
     }
     if (e.affectsConfiguration('multiGitExplorer.countUntracked')) this.refreshAll();
     if (e.affectsConfiguration('multiGitExplorer.backgroundRefreshMinutes')) this.startBackgroundRefresh();
@@ -466,7 +655,7 @@ export class RepoStore implements vscode.Disposable {
 
   private startBackgroundRefresh(): void {
     clearInterval(this.backgroundTimer);
-    const minutes = config().get('backgroundRefreshMinutes', 5);
+    const minutes = clampSetting(config().get('backgroundRefreshMinutes'), 0, MAX_BACKGROUND_MINUTES, 5);
     if (minutes > 0) {
       this.backgroundTimer = setInterval(() => this.onBackgroundTick(), minutes * 60_000);
     }

@@ -24,7 +24,11 @@ export class TaskQueue {
   private seq = 0;
   private idleWaiters: (() => void)[] = [];
 
-  constructor(private concurrency: number) {}
+  private concurrency: number;
+
+  constructor(concurrency: number) {
+    this.concurrency = Math.max(1, concurrency);
+  }
 
   setConcurrency(concurrency: number): void {
     this.concurrency = Math.max(1, concurrency);

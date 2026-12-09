@@ -141,3 +141,12 @@ test('a Limiter passes on failures, and clear cancels what has not started', asy
   assert.equal(started, 1);
   assert.equal(await limiter.run(async () => 'after'), 'after', 'still usable');
 });
+
+test('a limit below one, as a setting may hold, still runs jobs one at a time', async () => {
+  const queue = new TaskQueue(0);
+  let ran = 0;
+  queue.enqueue('a', 0, async () => void ran++);
+  queue.enqueue('b', 0, async () => void ran++);
+  await queue.onIdle();
+  assert.equal(ran, 2);
+});

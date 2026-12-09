@@ -2,7 +2,24 @@
 
 ## Unreleased
 
+Lighter on the machine, above all when git is slow or files change all the time.
+
+- A repo whose files keep changing, as under a dev server or a build that watches, is checked at the latest 2 seconds after the first change. Before, each change put the check off again, so its row could stay out of date for as long as the changes kept coming.
+- A check that finds a repo as it was draws nothing again. Before, every check redrew the repo's row and the folders above it, which had VS Code list every open folder below them again, on each return to the window and each background refresh.
+- A repo isn't checked back to back: after a check, the next one set off by a file change waits four times as long as the check took, 30 seconds at most. A quick repo notices nothing; a repo whose `git status` takes seconds no longer runs it over and over while files change.
+- A repo whose `git status` timed out rests for 30 seconds, then twice as long after each further timeout, up to 10 minutes, instead of being tried again at every file change, return to the window and background refresh. **Refresh** still checks it at once.
+- When a check times out, half as many git processes run at once, down to one, and one more again after every 20 checks that work, back up to `maxConcurrency`. A repo that times out every time counts once, so one huge repo doesn't slow the others.
+- Searching for repos again, as when a file appears in a folder outside any repo, redraws the views and dims ignored files anew only if the repos or the searched folders changed.
+- A change to a file git ignores, such as a log or a build's output, no longer has the repo checked. git is asked once which of the changed files it ignores (`git check-ignore`, which reads no working tree) and the answer is remembered until `.gitignore`, `.git/info/exclude` or the index changes.
+- A commit, a staged file or a checkout in a **linked worktree** or a **submodule** now updates its own row at once. Their git directory is inside another repo's `.git`, and the change used to be taken for that repo's, leaving the row out of date until the next background refresh.
+- **Cancel** on Fetch All, Pull All and Push All now stops git in the repos under way too, instead of waiting for each, up to 2 minutes when a server can't be reached. Those repos count as not done.
+- Folders whose contents change are drawn again together, each once, instead of once for every file made or removed.
+- Undo in the file tree keeps the last 50 operations and at most 100 MB of deleted files' contents, instead of everything deleted since the window opened. Deleting many files at once keeps them for undo only up to that size.
 - A folder that was searched and holds no repos no longer says `no git` after its name. `not scanned` and `excluded` still say why a folder shows no repos.
+- While filtering, each folder looks only at the repos below it and the repos it's in, instead of at every repo, and reads its folder once instead of asking the disk about each file.
+- What the views remember of files, folders and repos is dropped when they're removed, instead of adding up until the window closes.
+- A folder added to the workspace, or a change to `scanDepth` or `exclude`, while repos are being searched for is now followed by another search, instead of going unnoticed until the next refresh.
+- `maxConcurrency` below 1 and `backgroundRefreshMinutes` above a day, which `settings.json` accepts, no longer stop all checks or run them without pause.
 
 ## 1.4.0
 

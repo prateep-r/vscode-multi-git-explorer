@@ -61,7 +61,10 @@ export class RepoDecorationProvider implements vscode.FileDecorationProvider, vs
   constructor(private readonly store: RepoStore) {
     this.disposables = [
       store.onDidChangeRepos(roots => this._onDidChange.fire(roots.flatMap(root => this.urisFor(root)))),
-      store.onDidDiscover(() => this._onDidChange.fire(undefined)),
+      store.onDidDiscover(() => {
+        for (const root of [...this.decoratedFiles.keys()]) if (!store.get(root)) this.decoratedFiles.delete(root);
+        this._onDidChange.fire(undefined);
+      }),
       vscode.workspace.onDidChangeConfiguration(e => {
         if (e.affectsConfiguration('multiGitExplorer.decorateExplorer') || affectsExplorerDecorations(e)) this._onDidChange.fire(undefined);
       }),

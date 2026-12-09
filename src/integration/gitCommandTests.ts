@@ -239,7 +239,7 @@ export function registerGitCommandTests(): void {
       assert.deepEqual(shown.map(m => m.text), ["Couldn't fetch 1 repo: search"]);
       const progress = vscode.window.withProgress;
       const cancelled = stub(vscode.window, 'withProgress', ((options, task) =>
-        progress(options, (p, token) => task(p, { ...token, isCancellationRequested: true }))) as typeof vscode.window.withProgress);
+        progress(options, (p, token) => task(p, { isCancellationRequested: true, onCancellationRequested: token.onCancellationRequested }))) as typeof vscode.window.withProgress);
       try {
         await withBrokenGit(async () => {
           shown = await messages({}, () => run('multiGitExplorer.fetchAll'));
@@ -490,7 +490,7 @@ export function registerGitCommandTests(): void {
       // Stopped before any repo ran.
       const progress = vscode.window.withProgress;
       restore = stub(vscode.window, 'withProgress', ((options, task) =>
-        progress(options, (p, token) => task(p, { ...token, isCancellationRequested: true }))) as typeof vscode.window.withProgress);
+        progress(options, (p, token) => task(p, { isCancellationRequested: true, onCancellationRequested: token.onCancellationRequested }))) as typeof vscode.window.withProgress);
       try {
         shown = await messages({}, () => run('multiGitExplorer.fetchAllHere', folder));
       } finally {
@@ -510,6 +510,41 @@ export function registerGitCommandTests(): void {
       restoreBar();
       rmSync(parent, { recursive: true, force: true });
       rmSync(remotes, { recursive: true, force: true });
+      await store.discover();
+    }
+  });
+
+  test('stopping a run stops git in the repos under way, which count as not done', async ({ store }) => {
+    const parent = at('docs', 'stop-test');
+    const slow = path.join(parent, 'slow');
+    rmSync(parent, { recursive: true, force: true });
+    mkdirSync(slow, { recursive: true });
+    const sh = (...args: string[]) => execFileSync('git', args, { cwd: slow, stdio: 'ignore' });
+    try {
+      // A remote that answers nothing for 5 seconds, as a server that can't be reached.
+      sh('init', '-q', '-b', 'main');
+      sh('config', 'protocol.ext.allow', 'always');
+      sh('remote', 'add', 'origin', 'ext::sleep 5');
+      await store.discover();
+      await waitFor('the repo', () => store.get(slow)?.cheap?.hasRemote);
+      const progress = vscode.window.withProgress;
+      const restore = stub(vscode.window, 'withProgress', ((options, task) =>
+        progress(options, p => {
+          const source = new vscode.CancellationTokenSource();
+          setTimeout(() => source.cancel(), 300);
+          return task(p, source.token);
+        })) as typeof vscode.window.withProgress);
+      const started = Date.now();
+      let shown: Shown[];
+      try {
+        shown = await messages({}, () => run('multiGitExplorer.fetchAllHere', { uri: vscode.Uri.file(parent), isDir: true }));
+      } finally {
+        restore();
+      }
+      assert.deepEqual(shown.map(m => m.text), ['Stopped after 0 of 1 repos. Fetched no repos.']);
+      assert.ok(Date.now() - started < 4_000, 'without waiting for git');
+    } finally {
+      rmSync(parent, { recursive: true, force: true });
       await store.discover();
     }
   });

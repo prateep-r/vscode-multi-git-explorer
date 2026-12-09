@@ -8,7 +8,7 @@ import { Priority, runPool } from './core/queue';
 import type { RepoEntry, RepoStore } from './store';
 import { GitStatus, type GitAPI, type GitChange, type GitExtension, type GitRepository } from './typings/git';
 import { openChange } from './views/changeCommand';
-import { gitPath } from './workspace';
+import { gitPath, maxConcurrency } from './workspace';
 import type { ExplorerNode, RepoExplorerProvider } from './views/repoExplorer';
 import type { ReposNode, ReposViewProvider } from './views/reposView';
 
@@ -40,7 +40,8 @@ export function registerCommands(
     return repo ? fn(repo) : undefined;
   };
 
-  const git = (repo: RepoEntry, args: string[], timeoutMs?: number) => runGit(repo.root, args, { gitPath: gitPath(), timeoutMs });
+  const git = (repo: RepoEntry, args: string[], timeoutMs?: number, signal?: AbortSignal) =>
+    runGit(repo.root, args, { gitPath: gitPath(), timeoutMs, signal });
 
   /**
    * What to push: a branch with no upstream gets one on the default remote,
@@ -61,14 +62,14 @@ export function registerCommands(
     return [];
   };
 
-  const BULK_GIT: Record<Exclude<BulkAction, 'refresh'>, (repo: RepoEntry) => Promise<unknown>> = {
-    fetch: repo => git(repo, ['fetch'], NETWORK_TIMEOUT_MS),
+  const BULK_GIT: Record<Exclude<BulkAction, 'refresh'>, (repo: RepoEntry, signal: AbortSignal) => Promise<unknown>> = {
+    fetch: (repo, signal) => git(repo, ['fetch'], NETWORK_TIMEOUT_MS, signal),
     // Never a merge commit, a rebase or a stash: only what can't go wrong in a repo nobody is looking at.
-    pull: repo => git(repo, ['pull', '--no-rebase', '--no-autostash', '--ff-only'], NETWORK_TIMEOUT_MS),
-    push: async repo => {
+    pull: (repo, signal) => git(repo, ['pull', '--no-rebase', '--no-autostash', '--ff-only'], NETWORK_TIMEOUT_MS, signal),
+    push: async (repo, signal) => {
       const args = await pushArgs(repo);
       if (!args) throw new Error('no remote to push to');
-      return git(repo, args, NETWORK_TIMEOUT_MS);
+      return git(repo, args, NETWORK_TIMEOUT_MS, signal);
     },
   };
 
@@ -119,7 +120,7 @@ export function registerCommands(
 
   return [
     vscode.commands.registerCommand('multiGitExplorer.refresh', async () => {
-      await store.discover();
+      await store.discover(true);
       store.refreshAll(Priority.User);
     }),
 
@@ -395,8 +396,8 @@ async function fetchAll(store: RepoStore): Promise<void> {
     void vscode.window.showInformationMessage('Multi-Git Explorer: no repos with a remote to fetch.');
     return;
   }
-  const outcomes = await runOnRepos(store, 'fetch', 'Fetching repos', repos, repo =>
-    runGit(repo.root, ['fetch'], { gitPath: gitPath(), timeoutMs: NETWORK_TIMEOUT_MS }),
+  const outcomes = await runOnRepos(store, 'fetch', 'Fetching repos', repos, (repo, signal) =>
+    runGit(repo.root, ['fetch'], { gitPath: gitPath(), timeoutMs: NETWORK_TIMEOUT_MS, signal }),
   );
   const failed = outcomes.filter(o => o.result === 'failed').map(o => o.name);
   if (failed.length) {
@@ -412,33 +413,42 @@ const BULK_TITLES: Record<Exclude<BulkAction, 'refresh'>, string> = {
 
 /**
  * Runs `run` in each repo, at most maxConcurrency at once, with a progress
- * notification that can stop the repos not started yet. A failure doesn't
- * stop the others. Each repo is re-checked as it finishes, so its row
- * updates while the rest run.
+ * notification that can stop the run: the repos not started yet are left,
+ * and git is stopped in those under way, which count as not done. A failure
+ * doesn't stop the others. Each repo is re-checked as it finishes, so its
+ * row updates while the rest run.
  */
 async function runOnRepos(
   store: RepoStore,
   action: BulkAction,
   title: string,
   repos: readonly RepoEntry[],
-  run: (repo: RepoEntry) => Promise<unknown>,
+  run: (repo: RepoEntry, signal: AbortSignal) => Promise<unknown>,
 ): Promise<BulkOutcome[]> {
-  const concurrency = vscode.workspace.getConfiguration('multiGitExplorer').get('maxConcurrency', 6);
   const outcomes: BulkOutcome[] = [];
   await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title, cancellable: true }, async (progress, token) => {
-    await runPool(repos, concurrency, async repo => {
-      if (token.isCancellationRequested) return;
-      try {
-        await run(repo);
-        outcomes.push({ name: repo.name, result: 'done' });
-      } catch (error) {
-        const { message } = error as Error;
-        const stderr = error instanceof GitError ? error.stderr.trim() : '';
-        outcomes.push({ name: repo.name, result: classifyError(action, `${message}\n${stderr}`), detail: `${repo.root}: ${stderr || message}` });
-      }
-      store.refresh(repo.root, Priority.Background);
-      progress.report({ message: `${outcomes.length} of ${repos.length}`, increment: 100 / repos.length });
-    });
+    const stop = new AbortController();
+    const onCancel = token.onCancellationRequested(() => stop.abort());
+    try {
+      await runPool(repos, maxConcurrency(), async repo => {
+        if (token.isCancellationRequested) return;
+        try {
+          await run(repo, stop.signal);
+          outcomes.push({ name: repo.name, result: 'done' });
+        } catch (error) {
+          // Stopped by the user, so neither done nor failed.
+          if (!stop.signal.aborted) {
+            const { message } = error as Error;
+            const stderr = error instanceof GitError ? error.stderr.trim() : '';
+            outcomes.push({ name: repo.name, result: classifyError(action, `${message}\n${stderr}`), detail: `${repo.root}: ${stderr || message}` });
+          }
+        }
+        store.refresh(repo.root, Priority.Background);
+        progress.report({ message: `${outcomes.length} of ${repos.length}`, increment: 100 / repos.length });
+      });
+    } finally {
+      onCancel.dispose();
+    }
   });
   return outcomes;
 }
