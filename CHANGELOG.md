@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.4.1
 
 Lighter on the machine, above all when git is slow or files change all the time.
 
