@@ -1,5 +1,6 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { compareWithRevision } from './compareWith';
 import { runGit } from './core/git';
 import { literalGlob, repoRelative } from './core/paths';
 import { resolveRemoteTarget, type RemoteTarget } from './core/remoteLink';
@@ -158,6 +159,9 @@ export function registerPathCommands(
 
     // Its menu item shows only once a file was selected for compare.
     command('multiGitExplorer.compareWithSelected', nodes => compare(compareWith!, nodes[0].uri)),
+
+    // Its menu item is on files, as for Open With.
+    command('multiGitExplorer.compareWithRevision', nodes => compareWithRevision(store, nodes.find(n => !n.isDir)!)),
 
     command('multiGitExplorer.compareSelected', nodes => {
       const files = nodes.filter(n => !n.isDir);

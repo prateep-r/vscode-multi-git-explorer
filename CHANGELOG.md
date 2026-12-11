@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Compare with...** on a file's right-click menu shows the file beside itself as it is somewhere else in git, picked from a list: `HEAD`, the branch yours follows (such as `origin/main`, as last fetched), what's staged, any branch or tag, an earlier commit that changed the file (followed through renames), or a commit whose hash you type. git runs only when you ask.
+
 ## 1.4.1
 
 Lighter on the machine, above all when git is slow or files change all the time.

@@ -309,6 +309,11 @@
         "category": "Multi-Git Explorer"
       },
       {
+        "command": "multiGitExplorer.compareWithRevision",
+        "title": "Compare with...",
+        "category": "Multi-Git Explorer"
+      },
+      {
         "command": "multiGitExplorer.openTimeline",
         "title": "Open Timeline",
         "category": "Multi-Git Explorer"
@@ -666,9 +671,14 @@
           "group": "7_compare@3"
         },
         {
-          "command": "multiGitExplorer.openTimeline",
+          "command": "multiGitExplorer.compareWithRevision",
           "when": "view == multiGitExplorer.explorer && viewItem =~ /^file(?!.*\\bdeleted\\b)/",
           "group": "7_compare@4"
+        },
+        {
+          "command": "multiGitExplorer.openTimeline",
+          "when": "view == multiGitExplorer.explorer && viewItem =~ /^file(?!.*\\bdeleted\\b)/",
+          "group": "7_compare@5"
         },
         {
           "command": "multiGitExplorer.cut",
@@ -895,6 +905,10 @@
         },
         {
           "command": "multiGitExplorer.compareSelected",
+          "when": "false"
+        },
+        {
+          "command": "multiGitExplorer.compareWithRevision",
           "when": "false"
         },
         {

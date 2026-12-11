@@ -548,4 +548,96 @@ export function registerGitCommandTests(): void {
       await store.discover();
     }
   });
+
+  test('Compare with... shows a file as it is in a branch, a tag, a commit or the index', async () => {
+    const repo = 'services/api-gateway';
+    const file: ExplorerNode = { uri: vscode.Uri.file(at(repo, 'README.md')), isDir: false };
+    const added: ExplorerNode = { uri: vscode.Uri.file(at(repo, 'compare-new.txt')), isDir: false };
+    type Item = vscode.QuickPickItem & { target?: unknown };
+    let lists: Item[][] = [];
+    /** Compare with..., its pickers answered in turn and `typed` given for the commit. */
+    const compare = async (node: ExplorerNode, picks: ((items: Item[]) => Item | undefined)[], typed?: string) => {
+      lists = [];
+      const restore = [
+        stub(vscode.window, 'showQuickPick', (async (items: Item[]) => {
+          lists.push(items);
+          return picks.shift()?.(items);
+        }) as never),
+        stub(vscode.window, 'showInputBox', (async () => typed) as never),
+      ];
+      let shown: Shown[] = [];
+      try {
+        const diffs = await intercept('vscode.diff', async () => {
+          shown = await messages({}, () => run('multiGitExplorer.compareWithRevision', node));
+        });
+        return { titles: diffs.map(d => d[2] as string), left: diffs[0]?.[0] as vscode.Uri, right: diffs[0]?.[1] as vscode.Uri, shown: shown.map(m => m.text) };
+      } finally {
+        restore.forEach(r => r());
+      }
+    };
+    const labelled = (text: string) => (items: Item[]) => items.find(i => i.label.endsWith(` ${text}`));
+    const first = (items: Item[]) => items[0];
+    const upstream = git(repo, 'rev-parse', '--abbrev-ref', '@{u}');
+    const current = git(repo, 'rev-parse', '--abbrev-ref', 'HEAD');
+
+    git(repo, 'tag', 'compare-test');
+    writeFileSync(added.uri.fsPath, 'new\n');
+    try {
+      // Outside any repo, with git failing, and with nothing picked.
+      assert.deepEqual(await compare({ uri: vscode.Uri.file(at('docs/README.md')), isDir: false }, []), {
+        titles: [], left: undefined, right: undefined, shown: ['README.md isn\'t in a git repo.'],
+      });
+      await withBrokenGit(async () => {
+        assert.match((await compare(file, [])).shown[0], /^Couldn't list the branches of api-gateway: /);
+      });
+      assert.deepEqual(await compare(file, []), { titles: [], left: undefined, right: undefined, shown: [] });
+
+      // What there is to pick from.
+      const labels = lists[0].map(i => i.label);
+      assert.deepEqual(labels.slice(0, 5), [
+        '$(git-commit) HEAD', `$(cloud) ${upstream}`, '$(diff-added) Staged', '$(history) An earlier version of this file…', '$(edit) A commit…',
+      ]);
+      for (const label of ['branches', 'remote branches', 'tags', `$(git-branch) ${current}`, '$(tag) compare-test']) assert.ok(labels.includes(label), label);
+      assert.match(lists[0].find(i => i.label === `$(git-branch) ${current}`)!.description!, /^current · /);
+      assert.doesNotMatch(lists[0].find(i => i.label === '$(tag) compare-test')!.description!, /current/);
+
+      // HEAD: the file as committed on the left, the file itself on the right.
+      const head = await compare(file, [labelled('HEAD')]);
+      assert.deepEqual([head.titles, head.shown], [['README.md (HEAD ↔ Working Tree)'], []]);
+      assert.equal(head.right.fsPath, file.uri.fsPath);
+      assert.equal((await vscode.workspace.openTextDocument(head.left)).getText().trim(), git(repo, 'show', 'HEAD:README.md'));
+
+      assert.deepEqual((await compare(file, [labelled(upstream)])).titles, [`README.md (${upstream} ↔ Working Tree)`]);
+      assert.deepEqual((await compare(file, [labelled('compare-test')])).titles, ['README.md (compare-test ↔ Working Tree)']);
+      const staged = await compare(file, [labelled('Staged')]);
+      assert.deepEqual(staged.titles, ['README.md (Staged ↔ Working Tree)']);
+      assert.equal((await vscode.workspace.openTextDocument(staged.left)).getText().trim(), git(repo, 'show', ':README.md'));
+
+      // An earlier commit of the file, picked from those that changed it.
+      const earlier = await compare(file, [labelled('An earlier version of this file…'), first]);
+      assert.match(earlier.titles[0], /^README\.md \([0-9a-f]{7,} ↔ Working Tree\)$/);
+      assert.match(lists[1][0].description!, /^[0-9a-f]{7,} · .+ · .+ ago$/);
+      assert.deepEqual((await compare(file, [labelled('An earlier version of this file…')])).titles, [], 'no commit picked');
+
+      // A commit that's typed.
+      assert.deepEqual((await compare(file, [labelled('A commit…')], ' HEAD ')).titles, ['README.md (HEAD ↔ Working Tree)']);
+      assert.deepEqual(await compare(file, [labelled('A commit…')]), { titles: [], left: undefined, right: undefined, shown: [] });
+      assert.deepEqual((await compare(file, [labelled('A commit…')], '  ')).titles, [], 'nothing typed');
+      assert.deepEqual((await compare(file, [labelled('A commit…')], 'no-such-commit')).shown, ['README.md isn\'t in no-such-commit.']);
+
+      // A file that's new is in none of them.
+      assert.deepEqual((await compare(added, [labelled('HEAD')])).shown, ['compare-new.txt isn\'t in HEAD.']);
+      assert.deepEqual((await compare(added, [labelled('Staged')])).shown, ['compare-new.txt isn\'t in Staged.']);
+      assert.deepEqual((await compare(added, [labelled('An earlier version of this file…')])).shown, ['compare-new.txt is in no commit yet.']);
+
+      // A repo with no remote and no tags lists only its branches.
+      await compare({ uri: vscode.Uri.file(at('frontend/local-sandbox/README.md')), isDir: false }, []);
+      const alone = lists[0].map(i => i.label);
+      assert.ok(alone.includes('branches') && !alone.includes('remote branches') && !alone.includes('tags'));
+      assert.ok(!alone.some(l => l.startsWith('$(cloud)')), 'no branch to follow');
+    } finally {
+      rmSync(added.uri.fsPath, { force: true });
+      git(repo, 'tag', '-d', 'compare-test');
+    }
+  });
 }
