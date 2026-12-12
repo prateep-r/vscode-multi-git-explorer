@@ -7,7 +7,7 @@ import { mkdirSync, rmSync, writeFileSync } from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import type { RepoEntry, RepoStore } from '../store';
-import { HeadContentProvider, headUri, REREAD_DELAY_MS } from '../views/headContent';
+import { HEAD_SCHEME, HeadContentProvider, headUri, REREAD_DELAY_MS } from '../views/headContent';
 import { IGNORE_CONCURRENCY, IgnoredDecorationProvider } from '../views/ignoredDecorations';
 import { ReposViewProvider } from '../views/reposView';
 import { StatusBar } from '../views/statusBar';
@@ -104,6 +104,12 @@ export function registerViewTests(): void {
     const provider = new HeadContentProvider();
     const uri = headUri(vscode.Uri.file(at('services/search/none.ts')), at('services/search'), 'none.ts');
     assert.equal(await provider.provideTextDocumentContent(uri), '');
+    // A tab restored from a version that showed only HEAD names no commit.
+    const readme = vscode.Uri.file(at('services/search/README.md'));
+    const old = readme.with({ scheme: HEAD_SCHEME, query: JSON.stringify({ root: at('services/search'), path: 'README.md' }) });
+    assert.equal(await provider.provideTextDocumentContent(old), await provider.provideTextDocumentContent(headUri(readme, at('services/search'), 'README.md')));
+    assert.notEqual(await provider.provideTextDocumentContent(old), '');
+    assert.equal(await provider.provideTextDocumentContent(readme.with({ scheme: HEAD_SCHEME, query: '{}' })), '');
     provider.dispose();
   });
 
@@ -112,25 +118,36 @@ export function registerViewTests(): void {
     const file = vscode.Uri.file(at('services/search/README.md'));
     const hash = 'a'.repeat(40);
     const uris = [headUri(file, root, 'README.md'), headUri(file, root, 'README.md', ''), headUri(file, root, 'README.md', hash), headUri(file, root, undefined)];
-    const other = headUri(vscode.Uri.file(at('services/api-gateway/README.md')), at('services/api-gateway'), 'README.md');
+    // One restored from a version that showed only HEAD, which names no commit.
+    uris.push(vscode.Uri.file(at('services/search/package.json')).with({ scheme: HEAD_SCHEME, query: JSON.stringify({ root, path: 'package.json' }) }));
+    const otherRoot = at('services/api-gateway');
+    const other = headUri(vscode.Uri.file(at('services/api-gateway/README.md')), otherRoot, 'README.md', 'main');
     const git = new vscode.EventEmitter<string>();
     const provider = new HeadContentProvider(git.event);
     const reread: string[] = [];
-    provider.onDidChange(uri => reread.push((JSON.parse(uri.query) as { ref: string }).ref));
+    provider.onDidChange(uri => reread.push((JSON.parse(uri.query) as { ref?: string }).ref ?? 'none'));
     try {
       for (const uri of [...uris, other]) await vscode.workspace.openTextDocument(uri);
       // One git command writes several files: they count once.
       git.fire(root);
       git.fire(root);
       await new Promise(resolve => setTimeout(resolve, REREAD_DELAY_MS * 3));
-      assert.deepEqual(reread.sort(), ['', 'HEAD']);
-      git.fire(root);
+      assert.deepEqual(reread.sort(), ['', 'HEAD', 'none']);
+      // A repo that's written to all the time doesn't keep another waiting.
+      git.fire(otherRoot);
+      const busy = setInterval(() => git.fire(root), REREAD_DELAY_MS / 5);
+      try {
+        await new Promise(resolve => setTimeout(resolve, REREAD_DELAY_MS * 3));
+      } finally {
+        clearInterval(busy);
+      }
+      assert.deepEqual(reread.sort(), ['', 'HEAD', 'main', 'none']);
     } finally {
       provider.dispose();
       git.dispose();
     }
     await new Promise(resolve => setTimeout(resolve, REREAD_DELAY_MS * 2));
-    assert.equal(reread.length, 2, 'nothing is read after it is disposed of');
+    assert.equal(reread.length, 4, 'nothing is read after it is disposed of');
   });
 
   test('ignored files: rows in many repos are checked a few repos at a time, even when batches overlap', async ({ store }) => {

@@ -414,6 +414,17 @@ export function registerStoreTests(): void {
       git(linked, 'commit', '-q', '-m', 'In the worktree');
       await waitFor('the commit', () => store.get(linked)?.status?.changedFiles === 0);
 
+      // It has the main repo's branches and tags: one written there tells what's open of the worktree to read again.
+      const written: string[] = [];
+      const listening = store.onDidChangeGit(root => written.push(root));
+      try {
+        git(main, 'tag', 'seen-in-worktree');
+        await waitFor('the tag', () => written.includes(linked));
+      } finally {
+        listening.dispose();
+        git(main, 'tag', '-d', 'seen-in-worktree');
+      }
+
       // It reads the main repo's info/exclude: a file it stops ignoring shows without being touched.
       const exclude = path.join(main, '.git', 'info', 'exclude');
       const before = readFileSync(exclude, 'utf8');

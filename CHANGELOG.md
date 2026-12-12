@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Diffs left open from before 1.5.0 show the file in HEAD on the left again, instead of nothing.
+- **Compare with...** now reads the branch you picked when a tag has the same name, finds the file in a merge commit from before it was renamed, and no longer offers a followed branch that's gone or takes a folder of the same name for the file.
+- **Compare with...** → **Staged** on a file in a conflict says so, instead of saying the file isn't staged.
+- Open diffs in a linked worktree follow branches and tags written in its main repo, and a repo that's written to all the time no longer keeps the diffs of others from updating.
+- Undo after deleting only files too big to keep now says they can't be brought back, instead of undoing what was done before the delete.
+
 ## 1.5.2
 
 - A diff with HEAD, a branch, a tag or what's staged now follows git while it's open: stage more, commit or fetch, and the left side shows it without opening the diff again.

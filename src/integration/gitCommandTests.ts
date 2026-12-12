@@ -640,6 +640,14 @@ export function registerGitCommandTests(): void {
       // A file that's new is in none of them.
       assert.deepEqual((await compare(added, [labelled('HEAD')])).shown, ['compare-new.txt isn\'t in HEAD.']);
       assert.deepEqual((await compare(added, [labelled('Staged')])).shown, ['compare-new.txt isn\'t in Staged.']);
+      // In a conflict the index has each side's file, and none as staged.
+      const blob = git(repo, 'hash-object', '-w', 'compare-new.txt');
+      execFileSync('git', ['update-index', '--index-info'], { cwd: at(repo), input: `100644 ${blob} 2\tcompare-new.txt\n` });
+      try {
+        assert.deepEqual((await compare(added, [labelled('Staged')])).shown, ['compare-new.txt is in a conflict, so nothing is staged for it yet.']);
+      } finally {
+        git(repo, 'rm', '-q', '--cached', 'compare-new.txt');
+      }
       assert.deepEqual((await compare(added, [labelled('An earlier version of this file…')])).shown, ['compare-new.txt is in no commit yet.']);
 
       // A file renamed since the last commit: its old name in the commits, its new one in the index.

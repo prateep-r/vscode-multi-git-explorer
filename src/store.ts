@@ -592,10 +592,13 @@ export class RepoStore implements vscode.Disposable {
         this.ignoreMemos.delete(root);
         this.scheduleRefresh(root);
         this._onDidChangeGit.fire(root);
-        // Linked worktrees read the repo's `info/exclude` and `config` too.
-        if (inside === 'info' || inside === 'config') {
+        // Linked worktrees read the repo's `info/exclude` and `config` too, and have its branches and tags.
+        const settings = inside === 'info' || inside === 'config';
+        if (settings || inside === 'refs' || inside === 'packed-refs') {
           for (const [linkedDir, linkedRoot] of this.linkedGitDirs) {
             if (!isInside(linkedDir, gitDir)) continue;
+            this._onDidChangeGit.fire(linkedRoot);
+            if (!settings) continue;
             this.ignoreMemos.delete(linkedRoot);
             this.scheduleRefresh(linkedRoot);
           }

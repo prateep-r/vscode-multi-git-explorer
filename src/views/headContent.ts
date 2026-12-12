@@ -32,21 +32,21 @@ export function headUri(fileUri: vscode.Uri, root: string, relPath: string | und
 export class HeadContentProvider implements vscode.TextDocumentContentProvider, vscode.Disposable {
   private readonly _onDidChange = new vscode.EventEmitter<vscode.Uri>();
   readonly onDidChange = this._onDidChange.event;
-  private readonly changedRoots = new Set<string>();
-  private timer: ReturnType<typeof setTimeout> | undefined;
+  /** A timer per repo, so one that's quiet isn't kept waiting by others that are written to. */
+  private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly subscription: vscode.Disposable | undefined;
 
   constructor(onDidChangeGit?: vscode.Event<string>) {
     this.subscription = onDidChangeGit?.(root => {
-      this.changedRoots.add(root);
-      clearTimeout(this.timer);
-      this.timer = setTimeout(() => this.reread(), REREAD_DELAY_MS);
+      clearTimeout(this.timers.get(root));
+      this.timers.set(root, setTimeout(() => this.reread(root), REREAD_DELAY_MS));
     });
   }
 
   async provideTextDocumentContent(uri: vscode.Uri): Promise<string> {
-    const { root, path, ref } = JSON.parse(uri.query) as Source;
-    if (!path) return '';
+    // Tabs restored from before other commits could be shown name none.
+    const { root, path, ref = 'HEAD' } = JSON.parse(uri.query) as Partial<Source>;
+    if (!root || !path) return '';
     try {
       return await runGit(root, ['show', `${ref}:${path}`], { gitPath: gitPath() });
     } catch {
@@ -54,17 +54,17 @@ export class HeadContentProvider implements vscode.TextDocumentContentProvider, 
     }
   }
 
-  private reread(): void {
+  private reread(changed: string): void {
+    this.timers.delete(changed);
     for (const document of vscode.workspace.textDocuments) {
       if (document.uri.scheme !== HEAD_SCHEME) continue;
-      const { root, path, ref } = JSON.parse(document.uri.query) as Source;
-      if (path && this.changedRoots.has(root) && !/^[0-9a-f]{40,}$/.test(ref)) this._onDidChange.fire(document.uri);
+      const { root, path, ref = 'HEAD' } = JSON.parse(document.uri.query) as Partial<Source>;
+      if (path && root === changed && !/^[0-9a-f]{40,}$/.test(ref)) this._onDidChange.fire(document.uri);
     }
-    this.changedRoots.clear();
   }
 
   dispose(): void {
-    clearTimeout(this.timer);
+    for (const timer of this.timers.values()) clearTimeout(timer);
     this.subscription?.dispose();
     this._onDidChange.dispose();
   }

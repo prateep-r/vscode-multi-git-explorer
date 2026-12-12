@@ -59,6 +59,8 @@ export class FileUndo {
         return;
       }
       await (direction === 'undo' ? this.applyUndo(op) : this.applyRedo(op));
+      // A delete that kept nothing only told what it couldn't bring back: there is nothing to do again.
+      if (op.kind === 'delete' && op.deleted.length === 0) return;
       if (direction === 'undo') this.stack.undoneOp(op);
       else this.stack.redoneOp(op);
       kept = true;

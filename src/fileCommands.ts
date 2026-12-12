@@ -252,8 +252,10 @@ export class FileOperations implements vscode.Disposable {
       }
     }
     const restorable = kept.filter(k => deleted.has(k.path));
-    if (restorable.length) {
-      this.undo.record({ kind: 'delete', label: undoLabel('delete', names([...deleted])), deleted: restorable, permanently: !useTrash, lost: lost.filter(l => deleted.has(l)) });
+    const gone = lost.filter(l => deleted.has(l));
+    // With nothing kept it's recorded too, so undo says so and doesn't undo what was done before it.
+    if (restorable.length || gone.length) {
+      this.undo.record({ kind: 'delete', label: undoLabel('delete', names([...deleted])), deleted: restorable, permanently: !useTrash, lost: gone });
     }
     if (failed.length) void vscode.window.showErrorMessage(`Couldn't delete ${failed.join('; ')}`);
     await this.afterChange(targets);

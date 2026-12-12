@@ -2,16 +2,16 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import type { GitError, GitOptions } from './core/git';
 import { repoRelative } from './core/paths';
-import { existsAt, INDEX, listFileCommits, listRefs, type Refs } from './core/revisions';
+import { existsAt, INDEX, isUnmerged, listFileCommits, listRefs, type Refs } from './core/revisions';
 import type { RepoStore } from './store';
 import { headUri } from './views/headContent';
 import { gitPath } from './workspace';
 
-/** What the file is compared with: `ref` for git, `label` for the user, and the file's name there if it was another. */
+/** What the file is compared with: `ref` for git, `label` for the user, and the names the file may have there if known. */
 interface Target {
   ref: string;
   label: string;
-  path?: string;
+  paths?: string[];
 }
 
 type Pick = vscode.QuickPickItem & { target?: Target | 'history' | 'typed' };
@@ -52,7 +52,7 @@ export async function compareWithRevision(store: RepoStore, file: vscode.Uri): P
   else target = picked?.target;
   if (!target) return;
 
-  const names = target.path ? [target.path] : renamedFrom ? [relPath, renamedFrom] : [relPath];
+  const names = target.paths ?? (renamedFrom ? [relPath, renamedFrom] : [relPath]);
   let inTarget: string | undefined;
   for (const candidate of names) {
     if (await existsAt(repo.root, target.ref, candidate, options)) {
@@ -61,7 +61,10 @@ export async function compareWithRevision(store: RepoStore, file: vscode.Uri): P
     }
   }
   if (!inTarget) {
-    void vscode.window.showInformationMessage(`${name} isn't in ${target.label}.`);
+    const conflict = target.ref === INDEX && (await isUnmerged(repo.root, relPath, options));
+    void vscode.window.showInformationMessage(
+      conflict ? `${name} is in a conflict, so nothing is staged for it yet.` : `${name} isn't in ${target.label}.`,
+    );
     return;
   }
   const left = headUri(file, repo.root, inTarget, target.ref);
@@ -78,13 +81,13 @@ function revisionPicks(refs: Refs): Pick[] {
           ...list.map(ref => ({
             label: `$(${icon}) ${ref.name}`,
             description: ref.name === current ? `current · ${ref.when}` : ref.when,
-            target: { ref: ref.name, label: ref.name },
+            target: { ref: ref.full, label: ref.name },
           })),
         ];
   return [
     { label: '$(git-commit) HEAD', description: 'the last commit', target: { ref: 'HEAD', label: 'HEAD' } },
     ...(refs.upstream
-      ? [{ label: `$(cloud) ${refs.upstream}`, description: `what ${refs.current} follows, as last fetched`, target: { ref: refs.upstream, label: refs.upstream } }]
+      ? [{ label: `$(cloud) ${refs.upstream.name}`, description: `what ${refs.current} follows, as last fetched`, target: { ref: refs.upstream.full, label: refs.upstream.name } }]
       : []),
     { label: '$(diff-added) Staged', description: 'what git add recorded', target: { ref: INDEX, label: 'Staged' } },
     { label: '$(history) An earlier version of this file…', description: 'pick from the commits that changed it', target: 'history' },
@@ -113,7 +116,7 @@ async function pickCommit(
     commits.map(c => ({
       label: `$(git-commit) ${c.subject}`,
       description: `${c.short} · ${c.author} · ${c.when}`,
-      target: { ref: c.hash, label: c.short, path: c.path },
+      target: { ref: c.hash, label: c.short, paths: c.paths },
     })),
     { title: `Compare ${name} with an earlier version`, placeHolder: 'Pick a commit, or type to search', matchOnDescription: true },
   );

@@ -117,7 +117,8 @@ export function registerUndoTests(): void {
           await t.undo.undo();
           assert.ok(existsSync(folder));
           assert.deepEqual(t.shown, [message]);
-          rmSync(folder, { recursive: true });
+          await t.undo.redo();
+          assert.ok(!existsSync(folder), 'what came back is deleted again');
         } finally {
           t.restore();
         }

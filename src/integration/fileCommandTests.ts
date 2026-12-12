@@ -220,6 +220,27 @@ export function registerFileCommandTests(): void {
       assert.ok(existsSync(path.join(dir, 'sub', 'd.txt')) && !existsSync(path.join(dir, 'a.txt')));
     }));
 
+  test('undoing a delete that kept nothing says so, and leaves what was done before it', ({ files }) =>
+    withScratch(async (dir, node) => {
+      const big = path.join(dir, 'big.bin');
+      writeFileSync(big, Buffer.alloc(5_000_001));
+      await vscode.commands.executeCommand('multiGitExplorer.rename', node('a.txt'), 'b.txt');
+      const d = dialogs(['Delete']);
+      try {
+        await files.delete([node('big.bin')]);
+        await files.undo.undo();
+        assert.match(d.shown.at(-1)!.text, /^Undo couldn't bring back big\.bin in full: /);
+        assert.ok(!existsSync(big) && existsSync(path.join(dir, 'b.txt')), 'the rename before it stays');
+        await files.undo.redo();
+        assert.ok(existsSync(path.join(dir, 'b.txt')), 'and there is nothing to do again');
+        // The next undo is the rename's.
+        await files.undo.undo();
+        assert.ok(existsSync(path.join(dir, 'a.txt')));
+      } finally {
+        d.restore();
+      }
+    }));
+
   test('Paste and drag and drop: cancelled, refused, into themselves, failing, and onto the same folder', ({ files, explorer }) =>
     withScratch(async (dir, node) => {
       mkdirSync(path.join(dir, 'other'));
