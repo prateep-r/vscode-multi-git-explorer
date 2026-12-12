@@ -124,6 +124,10 @@ export class RepoStore implements vscode.Disposable {
   /** Fires with a folder whose direct contents changed (file added or removed). */
   readonly onDidChangeFolder = this._onDidChangeFolder.event;
 
+  private readonly _onDidChangeGit = new vscode.EventEmitter<string>();
+  /** Fires with the root of a repo as soon as its commits, branches or index were written, before it's checked. */
+  readonly onDidChangeGit = this._onDidChangeGit.event;
+
   private readonly _onDidRemove = new vscode.EventEmitter<string>();
   /** Fires with a file or folder that was removed, so what's remembered of it can be dropped. */
   readonly onDidRemove = this._onDidRemove.event;
@@ -146,6 +150,7 @@ export class RepoStore implements vscode.Disposable {
       this._onDidChangeRepos,
       this._onDidDiscover,
       this._onDidChangeFolder,
+      this._onDidChangeGit,
       this._onDidRemove,
     );
     this.startBackgroundRefresh();
@@ -586,6 +591,7 @@ export class RepoStore implements vscode.Disposable {
         // What git ignores may be different now: `info/exclude` says so, and a file added to the index no longer is.
         this.ignoreMemos.delete(root);
         this.scheduleRefresh(root);
+        this._onDidChangeGit.fire(root);
         // Linked worktrees read the repo's `info/exclude` and `config` too.
         if (inside === 'info' || inside === 'config') {
           for (const [linkedDir, linkedRoot] of this.linkedGitDirs) {

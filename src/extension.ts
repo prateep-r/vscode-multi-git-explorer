@@ -39,6 +39,7 @@ export function activate(context: vscode.ExtensionContext): MultiGitExplorerApi 
   const reposTree = vscode.window.createTreeView('multiGitExplorer.repos', { treeDataProvider: reposView, showCollapseAll: true, canSelectMany: true });
   reposView.attach(reposTree);
   const files = new FileOperations(store, explorer);
+  const headContent = new HeadContentProvider(store.onDidChangeGit);
   const problems = new ProblemDecorationProvider();
   const ignored = new IgnoredDecorationProvider(store);
   const cut = new CutDecorationProvider(files);
@@ -71,7 +72,8 @@ export function activate(context: vscode.ExtensionContext): MultiGitExplorerApi 
     problems,
     vscode.window.registerFileDecorationProvider(problems),
     vscode.window.registerFileDecorationProvider(cut),
-    vscode.workspace.registerTextDocumentContentProvider(HEAD_SCHEME, new HeadContentProvider()),
+    headContent,
+    vscode.workspace.registerTextDocumentContentProvider(HEAD_SCHEME, headContent),
     new StatusBar(store),
     ...registerCommands(store, reposView, explorer, log),
     ...registerChatTargets(explorerTree),

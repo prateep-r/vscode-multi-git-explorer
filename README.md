@@ -212,6 +212,8 @@ Press <kbd>Cmd</kbd>/<kbd>Ctrl</kbd>+<kbd>Z</kbd> in **Files** to undo the last 
 - Undoing asks first as `explorer.confirmUndo` says: always for a new file or folder, for a paste or dropped files unless it's `light`, and for a rename or move only when it's `verbose`.
 - `explorer.enableUndo` turns it off.
 
+When undoing a delete can't bring everything back, a message says so.
+
 A change is not undone if its files have changed since, for example in a terminal.
 
 ### Send files to an AI chat

@@ -611,7 +611,19 @@ export function registerGitCommandTests(): void {
       assert.deepEqual((await compare(file, [labelled('compare-test')])).titles, ['README.md (compare-test ↔ Working Tree)']);
       const staged = await compare(file, [labelled('Staged')]);
       assert.deepEqual(staged.titles, ['README.md (Staged ↔ Working Tree)']);
-      assert.equal((await vscode.workspace.openTextDocument(staged.left)).getText().trim(), git(repo, 'show', ':README.md'));
+      const stagedDocument = await vscode.workspace.openTextDocument(staged.left);
+      assert.equal(stagedDocument.getText().trim(), git(repo, 'show', ':README.md'));
+
+      // What's open follows the index: staging more shows on the left without opening it again.
+      const readme = readFileSync(file.uri.fsPath, 'utf8');
+      try {
+        writeFileSync(file.uri.fsPath, `${readme}staged while open\n`);
+        git(repo, 'add', 'README.md');
+        await waitFor('the newly staged line', () => stagedDocument.getText().includes('staged while open'));
+      } finally {
+        git(repo, 'reset', '-q', 'HEAD', '--', 'README.md');
+        writeFileSync(file.uri.fsPath, readme);
+      }
 
       // An earlier commit of the file, picked from those that changed it.
       const earlier = await compare(file, [labelled('An earlier version of this file…'), first]);

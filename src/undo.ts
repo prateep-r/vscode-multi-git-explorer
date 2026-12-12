@@ -8,7 +8,7 @@ export const MAX_UNDO_FILE_SIZE = 5_000_000;
 export type FileOp =
   | { kind: 'rename' | 'move'; label: string; moves: { from: string; to: string }[] }
   | { kind: 'create' | 'paste' | 'import'; label: string; created: { path: string; isDir: boolean; source?: string }[] }
-  | { kind: 'delete'; label: string; deleted: { path: string; isDir: boolean; content?: Uint8Array }[]; permanently: boolean };
+  | { kind: 'delete'; label: string; deleted: { path: string; isDir: boolean; content?: Uint8Array }[]; permanently: boolean; lost?: string[] };
 
 /**
  * Undo and redo for the file tree's operations, with Cmd/Ctrl+Z and
@@ -17,6 +17,7 @@ export type FileOp =
  * files, so the tree keeps its own. As in the built-in Explorer: undoing a
  * delete restores files of up to 5 MB and recreates folders empty, it follows
  * `explorer.enableUndo` and `explorer.confirmUndo`, and redo doesn't ask.
+ * Unlike it, undoing a delete says what it couldn't bring back.
  */
 export class FileUndo {
   private readonly stack = new UndoStack<FileOp>();
@@ -107,6 +108,7 @@ export class FileUndo {
           else await vscode.workspace.fs.writeFile(uri, d.content!);
         }
         await this.afterChange(op.deleted.map(d => ({ uri: vscode.Uri.file(d.path), isDir: d.isDir })));
+        if (op.lost?.length) void vscode.window.showWarningMessage(lostMessage(op.lost, op.permanently));
         return;
     }
   }
@@ -162,32 +164,46 @@ export class FileUndo {
   }
 }
 
+/** What undoing a delete says of the files and folder contents it couldn't bring back. */
+export function lostMessage(lost: readonly string[], permanently: boolean): string {
+  const what = lost.length === 1 ? path.basename(lost[0]) : `${lost.length} files and folders`;
+  const where = permanently ? '' : ` Look in the ${process.platform === 'win32' ? 'Recycle Bin' : 'Trash'}.`;
+  return `Undo couldn't bring back ${what} in full: files over 5 MB, the files in a folder, and what's past 100 MB in one delete aren't kept.${where}`;
+}
+
 /**
  * What a delete keeps for undoing it: files up to 5 MB with their contents,
  * folders as empty folders. Once the files kept hold `maxBytes` together, the
- * rest aren't kept, so deleting many files at once doesn't read them all into memory.
+ * rest aren't kept, so deleting many files at once doesn't read them all into
+ * memory. `lost` are the files not kept and the folders that had something in
+ * them, which undo can't bring back as they were.
  */
 export async function snapshotForUndo(
   items: readonly { uri: vscode.Uri; isDir: boolean }[],
   maxBytes = MAX_UNDO_BYTES,
-): Promise<{ path: string; isDir: boolean; content?: Uint8Array }[]> {
+): Promise<{ kept: { path: string; isDir: boolean; content?: Uint8Array }[]; lost: string[] }> {
   const kept: { path: string; isDir: boolean; content?: Uint8Array }[] = [];
+  const lost: string[] = [];
   let held = 0;
   for (const item of items) {
-    if (item.isDir) {
-      kept.push({ path: item.uri.fsPath, isDir: true });
-      continue;
-    }
     try {
+      if (item.isDir) {
+        kept.push({ path: item.uri.fsPath, isDir: true });
+        if ((await vscode.workspace.fs.readDirectory(item.uri)).length > 0) lost.push(item.uri.fsPath);
+        continue;
+      }
       const stat = await vscode.workspace.fs.stat(item.uri);
-      if (stat.size > MAX_UNDO_FILE_SIZE || held + stat.size > maxBytes) continue;
+      if (stat.size > MAX_UNDO_FILE_SIZE || held + stat.size > maxBytes) {
+        lost.push(item.uri.fsPath);
+        continue;
+      }
       held += stat.size;
       kept.push({ path: item.uri.fsPath, isDir: false, content: await vscode.workspace.fs.readFile(item.uri) });
     } catch {
       // Gone already, so there's nothing to keep.
     }
   }
-  return kept;
+  return { kept, lost };
 }
 
 export function names(paths: readonly string[]): string[] {

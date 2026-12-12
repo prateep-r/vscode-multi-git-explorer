@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- A diff with HEAD, a branch, a tag or what's staged now follows git while it's open: stage more, commit or fetch, and the left side shows it without opening the diff again.
+- Undoing a delete now says so when it couldn't bring everything back: files over 5 MB, the files inside a folder, and what's past 100 MB in one delete aren't kept for undo.
+
 ## 1.5.1
 
 - **Compare with Branch, Tag or Commit...** is on an editor tab's right-click menu too, and in the Command Palette for the active file. It's the file tree's **Compare with...**.

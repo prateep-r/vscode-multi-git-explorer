@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { FileUndo, MAX_UNDO_FILE_SIZE, snapshotForUndo } from '../undo';
+import { FileUndo, lostMessage, MAX_UNDO_FILE_SIZE, snapshotForUndo } from '../undo';
 import { stub, test, withScratch } from './harness';
 
 /** A FileUndo of its own, with the dialogs it shows answered and recorded. */
@@ -16,7 +16,11 @@ function undoWith(answer: string | undefined) {
     shown.push(text);
     return answer;
   }) as never;
-  const restore = [stub(vscode.window, 'showInformationMessage', answers), stub(vscode.window, 'showErrorMessage', answers)];
+  const restore = [
+    stub(vscode.window, 'showInformationMessage', answers),
+    stub(vscode.window, 'showErrorMessage', answers),
+    stub(vscode.window, 'showWarningMessage', answers),
+  ];
   return { undo, shown, changed, restore: () => restore.forEach(r => r()) };
 }
 
@@ -89,9 +93,41 @@ export function registerUndoTests(): void {
           assert.ok(existsSync(folder) && readFileSync(file, 'utf8') === 'kept');
           await t.undo.redo();
           assert.ok(!existsSync(folder) && !existsSync(file));
+          assert.deepEqual(t.shown, [], 'all of it came back');
         } finally {
           t.restore();
         }
+      }
+    }));
+
+  test('undoing a delete says what it couldn\'t bring back', () =>
+    withScratch(async dir => {
+      const folder = path.join(dir, 'full');
+      const big = path.join(dir, 'big.bin');
+      const trash = process.platform === 'win32' ? 'Recycle Bin' : 'Trash';
+      const why = 'files over 5 MB, the files in a folder, and what\'s past 100 MB in one delete aren\'t kept.';
+      const cases: [string[], boolean, string][] = [
+        [[big], true, `Undo couldn't bring back big.bin in full: ${why}`],
+        [[folder, big], false, `Undo couldn't bring back 2 files and folders in full: ${why} Look in the ${trash}.`],
+      ];
+      for (const [lost, permanently, message] of cases) {
+        const t = undoWith(undefined);
+        try {
+          t.undo.record({ kind: 'delete', label: 'Delete', permanently, lost, deleted: [{ path: folder, isDir: true }] });
+          await t.undo.undo();
+          assert.ok(existsSync(folder));
+          assert.deepEqual(t.shown, [message]);
+          rmSync(folder, { recursive: true });
+        } finally {
+          t.restore();
+        }
+      }
+      const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+      Object.defineProperty(process, 'platform', { value: process.platform === 'win32' ? 'darwin' : 'win32' });
+      try {
+        assert.match(lostMessage([big], false), process.platform === 'win32' ? /Look in the Recycle Bin\.$/ : /Look in the Trash\.$/);
+      } finally {
+        Object.defineProperty(process, 'platform', platform);
       }
     }));
 
@@ -117,22 +153,29 @@ export function registerUndoTests(): void {
     withScratch(async dir => {
       const big = path.join(dir, 'big.bin');
       writeFileSync(big, Buffer.alloc(MAX_UNDO_FILE_SIZE + 1));
-      const kept = await snapshotForUndo([
+      mkdirSync(path.join(dir, 'full'));
+      writeFileSync(path.join(dir, 'full', 'inside.txt'), 'x');
+      const { kept, lost } = await snapshotForUndo([
         { uri: vscode.Uri.file(path.join(dir, 'a.txt')), isDir: false },
         { uri: vscode.Uri.file(path.join(dir, 'sub')), isDir: true },
         { uri: vscode.Uri.file(big), isDir: false },
         { uri: vscode.Uri.file(path.join(dir, 'missing.txt')), isDir: false },
+        { uri: vscode.Uri.file(path.join(dir, 'full')), isDir: true },
+        { uri: vscode.Uri.file(path.join(dir, 'missing')), isDir: true },
       ]);
+      assert.deepEqual(lost.map(l => path.basename(l)), ['big.bin', 'full'], 'a file too big to keep, and a folder with files in it');
       assert.deepEqual(
         kept.map(k => [path.basename(k.path), k.isDir, k.content?.length]),
         [
           ['a.txt', false, 2],
           ['sub', true, undefined],
+          ['full', true, undefined],
+          ['missing', true, undefined],
         ],
       );
       // Deleting many files at once keeps them only until they hold too much together.
       writeFileSync(path.join(dir, 'b.txt'), 'b\n');
       const few = await snapshotForUndo(['a.txt', 'b.txt'].map(name => ({ uri: vscode.Uri.file(path.join(dir, name)), isDir: false })), 3);
-      assert.deepEqual(few.map(k => path.basename(k.path)), ['a.txt']);
+      assert.deepEqual([few.kept.map(k => path.basename(k.path)), few.lost.map(l => path.basename(l))], [['a.txt'], ['b.txt']]);
     }));
 }

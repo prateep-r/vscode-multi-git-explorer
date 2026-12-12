@@ -240,7 +240,7 @@ export class FileOperations implements vscode.Disposable {
       );
       if (choice !== button) return;
     }
-    const kept = await snapshotForUndo(targets);
+    const { kept, lost } = await snapshotForUndo(targets);
     const failed: string[] = [];
     const deleted = new Set<string>();
     for (const target of targets) {
@@ -253,7 +253,7 @@ export class FileOperations implements vscode.Disposable {
     }
     const restorable = kept.filter(k => deleted.has(k.path));
     if (restorable.length) {
-      this.undo.record({ kind: 'delete', label: undoLabel('delete', names([...deleted])), deleted: restorable, permanently: !useTrash });
+      this.undo.record({ kind: 'delete', label: undoLabel('delete', names([...deleted])), deleted: restorable, permanently: !useTrash, lost: lost.filter(l => deleted.has(l)) });
     }
     if (failed.length) void vscode.window.showErrorMessage(`Couldn't delete ${failed.join('; ')}`);
     await this.afterChange(targets);

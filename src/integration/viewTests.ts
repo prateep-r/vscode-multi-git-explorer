@@ -7,7 +7,7 @@ import { mkdirSync, rmSync, writeFileSync } from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import type { RepoEntry, RepoStore } from '../store';
-import { HeadContentProvider, headUri } from '../views/headContent';
+import { HeadContentProvider, headUri, REREAD_DELAY_MS } from '../views/headContent';
 import { IGNORE_CONCURRENCY, IgnoredDecorationProvider } from '../views/ignoredDecorations';
 import { ReposViewProvider } from '../views/reposView';
 import { StatusBar } from '../views/statusBar';
@@ -104,6 +104,33 @@ export function registerViewTests(): void {
     const provider = new HeadContentProvider();
     const uri = headUri(vscode.Uri.file(at('services/search/none.ts')), at('services/search'), 'none.ts');
     assert.equal(await provider.provideTextDocumentContent(uri), '');
+    provider.dispose();
+  });
+
+  test('open HEAD documents are read again when the repo\'s git files change, but not those of one commit', async () => {
+    const root = at('services/search');
+    const file = vscode.Uri.file(at('services/search/README.md'));
+    const hash = 'a'.repeat(40);
+    const uris = [headUri(file, root, 'README.md'), headUri(file, root, 'README.md', ''), headUri(file, root, 'README.md', hash), headUri(file, root, undefined)];
+    const other = headUri(vscode.Uri.file(at('services/api-gateway/README.md')), at('services/api-gateway'), 'README.md');
+    const git = new vscode.EventEmitter<string>();
+    const provider = new HeadContentProvider(git.event);
+    const reread: string[] = [];
+    provider.onDidChange(uri => reread.push((JSON.parse(uri.query) as { ref: string }).ref));
+    try {
+      for (const uri of [...uris, other]) await vscode.workspace.openTextDocument(uri);
+      // One git command writes several files: they count once.
+      git.fire(root);
+      git.fire(root);
+      await new Promise(resolve => setTimeout(resolve, REREAD_DELAY_MS * 3));
+      assert.deepEqual(reread.sort(), ['', 'HEAD']);
+      git.fire(root);
+    } finally {
+      provider.dispose();
+      git.dispose();
+    }
+    await new Promise(resolve => setTimeout(resolve, REREAD_DELAY_MS * 2));
+    assert.equal(reread.length, 2, 'nothing is read after it is disposed of');
   });
 
   test('ignored files: rows in many repos are checked a few repos at a time, even when batches overlap', async ({ store }) => {
