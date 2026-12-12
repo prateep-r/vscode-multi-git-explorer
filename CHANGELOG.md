@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.5.3
 
 - Diffs left open from before 1.5.0 show the file in HEAD on the left again, instead of nothing.
 - **Compare with...** now reads the branch you picked when a tag has the same name, finds the file in a merge commit from before it was renamed, and no longer offers a followed branch that's gone or takes a folder of the same name for the file.
