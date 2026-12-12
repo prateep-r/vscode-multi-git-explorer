@@ -148,7 +148,7 @@ Fetch appears only for repos with a remote, Pull only for branches with an upstr
 | Reveal in Explorer View | All rows | Selects the same item in the built-in Explorer, where other extensions' menu items appear |
 | Find in Folder… | Folders, repos | Opens the Search view limited to the folder |
 | Select for Compare, then Compare with Selected | Files | Shows the differences between two files. With two files selected, use **Compare Selected** |
-| Compare with... | Files | Shows the file beside itself as it is in `HEAD`, the branch yours follows (such as `origin/main`, as last fetched), what's staged, another branch, a tag, or an earlier commit of the file, picked from a list |
+| Compare with... | Files | Also on an editor tab's right-click menu and in the Command Palette, as **Compare with Branch, Tag or Commit...**. Shows the file beside itself as it is in `HEAD`, the branch yours follows (such as `origin/main`, as last fetched), what's staged, another branch, a tag, or an earlier commit of the file, picked from a list |
 | Open Timeline | Files | Opens the file and shows its history (commits and local saves) in the Timeline view |
 | Cut / Copy / Paste | All rows | Moves or copies items to another folder. Pasting onto a taken name creates `name copy.ext`; moving onto a taken name asks before replacing it |
 | Copy Path / Copy Relative Path | All rows | Copies the full path, or the path from the project folder. Several rows are copied one per line |

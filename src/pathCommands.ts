@@ -161,7 +161,13 @@ export function registerPathCommands(
     command('multiGitExplorer.compareWithSelected', nodes => compare(compareWith!, nodes[0].uri)),
 
     // Its menu item is on files, as for Open With.
-    command('multiGitExplorer.compareWithRevision', nodes => compareWithRevision(store, nodes.find(n => !n.isDir)!)),
+    command('multiGitExplorer.compareWithRevision', nodes => compareWithRevision(store, nodes.find(n => !n.isDir)!.uri)),
+
+    // From an editor tab's right-click menu; from the Command Palette, the active file.
+    vscode.commands.registerCommand('multiGitExplorer.compareFileWithRevision', async (uri?: unknown) => {
+      const file = uri instanceof vscode.Uri ? uri : activeFile();
+      if (file?.scheme === 'file') await compareWithRevision(store, file);
+    }),
 
     command('multiGitExplorer.compareSelected', nodes => {
       const files = nodes.filter(n => !n.isDir);

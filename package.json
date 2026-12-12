@@ -314,6 +314,11 @@
         "category": "Multi-Git Explorer"
       },
       {
+        "command": "multiGitExplorer.compareFileWithRevision",
+        "title": "Compare with Branch, Tag or Commit...",
+        "category": "Multi-Git Explorer"
+      },
+      {
         "command": "multiGitExplorer.openTimeline",
         "title": "Open Timeline",
         "category": "Multi-Git Explorer"
@@ -731,6 +736,11 @@
           "command": "multiGitExplorer.revealInFiles",
           "when": "resourceScheme == file",
           "group": "2_files@2"
+        },
+        {
+          "command": "multiGitExplorer.compareFileWithRevision",
+          "when": "resourceScheme == file",
+          "group": "2_files@3"
         }
       ],
       "explorer/context": [
@@ -781,6 +791,10 @@
       "commandPalette": [
         {
           "command": "multiGitExplorer.revealInFiles",
+          "when": "resourceScheme == file"
+        },
+        {
+          "command": "multiGitExplorer.compareFileWithRevision",
           "when": "resourceScheme == file"
         },
         {

@@ -549,14 +549,14 @@ export function registerGitCommandTests(): void {
     }
   });
 
-  test('Compare with... shows a file as it is in a branch, a tag, a commit or the index', async () => {
+  test('Compare with... shows a file as it is in a branch, a tag, a commit or the index', async ({ store }) => {
     const repo = 'services/api-gateway';
     const file: ExplorerNode = { uri: vscode.Uri.file(at(repo, 'README.md')), isDir: false };
     const added: ExplorerNode = { uri: vscode.Uri.file(at(repo, 'compare-new.txt')), isDir: false };
     type Item = vscode.QuickPickItem & { target?: unknown };
     let lists: Item[][] = [];
     /** Compare with..., its pickers answered in turn and `typed` given for the commit. */
-    const compare = async (node: ExplorerNode, picks: ((items: Item[]) => Item | undefined)[], typed?: string) => {
+    const compare = async (node: unknown, picks: ((items: Item[]) => Item | undefined)[], typed?: string, command = 'compareWithRevision') => {
       lists = [];
       const restore = [
         stub(vscode.window, 'showQuickPick', (async (items: Item[]) => {
@@ -568,7 +568,7 @@ export function registerGitCommandTests(): void {
       let shown: Shown[] = [];
       try {
         const diffs = await intercept('vscode.diff', async () => {
-          shown = await messages({}, () => run('multiGitExplorer.compareWithRevision', node));
+          shown = await messages({}, () => run(`multiGitExplorer.${command}`, node));
         });
         return { titles: diffs.map(d => d[2] as string), left: diffs[0]?.[0] as vscode.Uri, right: diffs[0]?.[1] as vscode.Uri, shown: shown.map(m => m.text) };
       } finally {
@@ -629,6 +629,44 @@ export function registerGitCommandTests(): void {
       assert.deepEqual((await compare(added, [labelled('HEAD')])).shown, ['compare-new.txt isn\'t in HEAD.']);
       assert.deepEqual((await compare(added, [labelled('Staged')])).shown, ['compare-new.txt isn\'t in Staged.']);
       assert.deepEqual((await compare(added, [labelled('An earlier version of this file…')])).shown, ['compare-new.txt is in no commit yet.']);
+
+      // A file renamed since the last commit: its old name in the commits, its new one in the index.
+      const moved: ExplorerNode = { uri: vscode.Uri.file(at(repo, 'src', 'moved.ts')), isDir: false };
+      git(repo, 'mv', 'src/index.ts', 'src/moved.ts');
+      try {
+        store.refresh(at(repo), Priority.User);
+        await waitFor('the rename', () => store.get(at(repo))?.changes?.get('src/moved.ts')?.origPath === 'src/index.ts');
+        const pathIn = (uri: vscode.Uri) => (JSON.parse(uri.query) as { path: string }).path;
+        const renamed = await compare(moved, [labelled('HEAD')]);
+        assert.deepEqual([renamed.titles, pathIn(renamed.left)], [['moved.ts (HEAD ↔ Working Tree)'], 'src/index.ts']);
+        assert.equal(pathIn((await compare(moved, [labelled('Staged')])).left), 'src/moved.ts');
+        assert.equal(pathIn((await compare(moved, [labelled('An earlier version of this file…'), first])).left), 'src/index.ts');
+        assert.deepEqual((await compare(moved, [labelled('A commit…')], 'no-such-commit')).shown, ['moved.ts isn\'t in no-such-commit.']);
+      } finally {
+        git(repo, 'mv', 'src/moved.ts', 'src/index.ts');
+        store.refresh(at(repo), Priority.User);
+        await waitFor('the name it had', () => !store.get(at(repo))?.changes?.has('src/moved.ts'));
+      }
+
+      // From an editor tab's menu, with its file; from the Command Palette, with the active editor's.
+      const tab = 'compareFileWithRevision';
+      assert.deepEqual((await compare(file.uri, [labelled('HEAD')], undefined, tab)).titles, ['README.md (HEAD ↔ Working Tree)']);
+      await vscode.commands.executeCommand('workbench.action.closeAllEditors');
+      assert.deepEqual([(await compare(undefined, [labelled('HEAD')], undefined, tab)).titles, lists.length], [[], 0], 'no editor open');
+      assert.equal((await compare(vscode.Uri.parse('untitled:x'), [], undefined, tab)).shown.length + lists.length, 0, 'not a file on disk');
+      await vscode.window.showTextDocument(file.uri);
+      assert.deepEqual((await compare(undefined, [labelled('HEAD')], undefined, tab)).titles, ['README.md (HEAD ↔ Working Tree)']);
+      await vscode.commands.executeCommand('workbench.action.closeAllEditors');
+
+      // A repo not checked yet has no changes to look the file up in.
+      const entry = store.get(at(repo))!;
+      const changes = entry.changes;
+      entry.changes = undefined;
+      try {
+        assert.deepEqual((await compare(file, [labelled('HEAD')])).titles, ['README.md (HEAD ↔ Working Tree)']);
+      } finally {
+        entry.changes = changes;
+      }
 
       // A repo with no remote and no tags lists only its branches.
       await compare({ uri: vscode.Uri.file(at('frontend/local-sandbox/README.md')), isDir: false }, []);

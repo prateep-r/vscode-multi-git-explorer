@@ -5,7 +5,6 @@ import { repoRelative } from './core/paths';
 import { existsAt, INDEX, listFileCommits, listRefs, type Refs } from './core/revisions';
 import type { RepoStore } from './store';
 import { headUri } from './views/headContent';
-import type { ExplorerNode } from './views/repoExplorer';
 import { gitPath } from './workspace';
 
 /** What the file is compared with: `ref` for git, `label` for the user, and the file's name there if it was another. */
@@ -22,15 +21,17 @@ type Pick = vscode.QuickPickItem & { target?: Target | 'history' | 'typed' };
  * commit or the index. git runs only when the user asks, to list what there
  * is to pick from and to read the one file.
  */
-export async function compareWithRevision(store: RepoStore, node: ExplorerNode): Promise<void> {
-  const name = path.basename(node.uri.fsPath);
-  const repo = store.repoContaining(node.uri.fsPath);
+export async function compareWithRevision(store: RepoStore, file: vscode.Uri): Promise<void> {
+  const name = path.basename(file.fsPath);
+  const repo = store.repoContaining(file.fsPath);
   if (!repo) {
     void vscode.window.showInformationMessage(`${name} isn't in a git repo.`);
     return;
   }
   const options = { gitPath: gitPath() };
-  const relPath = repoRelative(repo.root, node.uri.fsPath);
+  const relPath = repoRelative(repo.root, file.fsPath);
+  // A file renamed since the last commit has its old name in the commits, and its new one in the index.
+  const renamedFrom = repo.changes?.get(relPath)?.origPath;
   let refs: Refs;
   try {
     refs = await listRefs(repo.root, options);
@@ -46,18 +47,25 @@ export async function compareWithRevision(store: RepoStore, node: ExplorerNode):
     matchOnDescription: true,
   });
   let target: Target | undefined;
-  if (picked?.target === 'history') target = await pickCommit(repo.root, relPath, name, options);
+  if (picked?.target === 'history') target = await pickCommit(repo.root, relPath, renamedFrom, name, options);
   else if (picked?.target === 'typed') target = await typeCommit(name);
   else target = picked?.target;
   if (!target) return;
 
-  const inTarget = target.path ?? relPath;
-  if (!(await existsAt(repo.root, target.ref, inTarget, options))) {
+  const names = target.path ? [target.path] : renamedFrom ? [relPath, renamedFrom] : [relPath];
+  let inTarget: string | undefined;
+  for (const candidate of names) {
+    if (await existsAt(repo.root, target.ref, candidate, options)) {
+      inTarget = candidate;
+      break;
+    }
+  }
+  if (!inTarget) {
     void vscode.window.showInformationMessage(`${name} isn't in ${target.label}.`);
     return;
   }
-  const left = headUri(node.uri, repo.root, inTarget, target.ref);
-  await vscode.commands.executeCommand('vscode.diff', left, node.uri, `${name} (${target.label} ↔ Working Tree)`);
+  const left = headUri(file, repo.root, inTarget, target.ref);
+  await vscode.commands.executeCommand('vscode.diff', left, file, `${name} (${target.label} ↔ Working Tree)`);
 }
 
 function revisionPicks(refs: Refs): Pick[] {
@@ -87,8 +95,16 @@ function revisionPicks(refs: Refs): Pick[] {
   ];
 }
 
-async function pickCommit(root: string, relPath: string, name: string, options: GitOptions): Promise<Target | undefined> {
-  const commits = await listFileCommits(root, relPath, 50, options);
+async function pickCommit(
+  root: string,
+  relPath: string,
+  renamedFrom: string | undefined,
+  name: string,
+  options: GitOptions,
+): Promise<Target | undefined> {
+  let commits = await listFileCommits(root, relPath, 50, options);
+  // No commit has the new name of a file renamed since the last one.
+  if (commits.length === 0 && renamedFrom) commits = await listFileCommits(root, renamedFrom, 50, options);
   if (commits.length === 0) {
     void vscode.window.showInformationMessage(`${name} is in no commit yet.`);
     return undefined;
