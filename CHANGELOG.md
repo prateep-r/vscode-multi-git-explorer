@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.5.1
 
 - **Compare with Branch, Tag or Commit...** is on an editor tab's right-click menu too, and in the Command Palette for the active file. It's the file tree's **Compare with...**.
 - **Compare with...** on a file renamed since the last commit finds it under its old name in commits, branches and tags, instead of saying it isn't there.
