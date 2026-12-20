@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The **Multi-Git Explorer** output log now shows the time of each line, and says every 5 minutes what ran in the background: git processes started and timed out, files the watcher reported, checks waiting, and the extension host's memory.
+
 ## 1.5.3
 
 - Diffs left open from before 1.5.0 show the file in HEAD on the left again, instead of nothing.

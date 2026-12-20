@@ -30,8 +30,14 @@ const GIT_ENV = {
   GIT_TERMINAL_PROMPT: '0',
 };
 
+/** git processes since the extension started, for the health line in the log (see `healthLine`). */
+export const gitStats = { started: 0, running: 0, timedOut: 0, slowestMs: 0 };
+
 export function runGit(cwd: string, args: string[], options: GitOptions = {}): Promise<string> {
   return new Promise((resolve, reject) => {
+    const started = Date.now();
+    gitStats.started++;
+    gitStats.running++;
     // Failing right away, rather than when git's output closes: a program git
     // started, such as ssh waiting for a server, may hold that open long after git is gone.
     options.signal?.addEventListener('abort', () => reject(new GitError(`git ${args[0]} cancelled`, '')), { once: true });
@@ -47,6 +53,9 @@ export function runGit(cwd: string, args: string[], options: GitOptions = {}): P
         signal: options.signal,
       },
       (error, stdout, stderr) => {
+        gitStats.running--;
+        gitStats.slowestMs = Math.max(gitStats.slowestMs, Date.now() - started);
+        if (error?.killed) gitStats.timedOut++;
         if (error && typeof error.code === 'number' && options.okExitCodes?.includes(error.code)) {
           resolve(stdout);
         } else if (error) {

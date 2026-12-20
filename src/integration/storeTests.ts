@@ -104,6 +104,22 @@ export function registerStoreTests(): void {
     }
   });
 
+  test('the log says, with the time, what ran in the background', async () => {
+    const lines: string[] = [];
+    const fresh = new RepoStore({ appendLine: (l: string) => void lines.push(l) } as unknown as vscode.OutputChannel, { healthMs: 50 });
+    try {
+      await fresh.discover();
+      const health = await waitFor('a health line', () => lines.find(l => l.includes('Health:')));
+      assert.match(health, /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d Health: last \d+ s \(timer \d+ ms late\): \d+ repos, git started \d+, timed out 0, /);
+      assert.match(lines[0], /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d Found \d+ repos/);
+    } finally {
+      fresh.dispose();
+    }
+    const written = lines.length;
+    await new Promise(r => setTimeout(r, 200));
+    assert.equal(lines.length, written, 'nothing more once disposed');
+  });
+
   test('in a large workspace, the first search checks the repos on screen at once, and the rest after a pause', async () => {
     const lines: string[] = [];
     const fresh = new RepoStore({ appendLine: (l: string) => void lines.push(l) } as unknown as vscode.OutputChannel);

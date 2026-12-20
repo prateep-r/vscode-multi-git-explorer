@@ -2,8 +2,9 @@ import { promises as fs } from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { discoverRepos } from './core/discovery';
-import { checkIgnore, readStatus, type GitError } from './core/git';
+import { checkIgnore, gitStats, readStatus, type GitError } from './core/git';
 import { readCheapState, readFingerprint, type CheapState } from './core/gitDir';
+import { healthLine, logTime } from './core/health';
 import { IgnoreMemo } from './core/ignoreMemo';
 import { firstPartBelow, isInside, underOpenedFolder, withSep } from './core/paths';
 import { AdaptiveLimit, ChangePacer, clampSetting, viewSignature, type PacingOptions } from './core/pacing';
@@ -54,6 +55,8 @@ export const STARTUP_PAUSE_MS = 5_000;
 const FULL_REFRESH_MS = 30 * 60_000;
 /** The longest `backgroundRefreshMinutes`: a day. A timer of more than 24.8 days fires at once, over and over. */
 const MAX_BACKGROUND_MINUTES = 24 * 60;
+/** How often the log says what ran in the background (see `healthLine`). */
+const HEALTH_MS = 5 * 60_000;
 /** Files inside .git whose changes affect what we show. */
 const RELEVANT_GIT_FILES = /^(HEAD|index|FETCH_HEAD|MERGE_HEAD|CHERRY_PICK_HEAD|REVERT_HEAD|ORIG_HEAD|config|packed-refs|refs|logs|rebase-merge|rebase-apply|info)$/;
 /** Changed files remembered per repo between checks, to ask git which it ignores; with more, the repo is just checked. */
@@ -103,6 +106,12 @@ export class RepoStore implements vscode.Disposable {
   private lastFullRefresh = Date.now();
   private backgroundTimer?: NodeJS.Timeout;
   private startupTimer?: NodeJS.Timeout;
+  private readonly healthEvery: number;
+  private readonly healthTimer: NodeJS.Timeout;
+  /** Files the watcher reported since the extension started. */
+  private fileEvents = 0;
+  /** When the last health line was written, and the counts then. */
+  private lastHealth = { at: Date.now(), gitStarted: gitStats.started, gitTimedOut: gitStats.timedOut, fileEvents: 0 };
   private discovered = false;
   private discovering?: Promise<void>;
   /** The search that's running, or the next, tells the views even if it finds nothing new. */
@@ -132,10 +141,10 @@ export class RepoStore implements vscode.Disposable {
   /** Fires with a file or folder that was removed, so what's remembered of it can be dropped. */
   readonly onDidRemove = this._onDidRemove.event;
 
-  /** `options` are for tests: how long `git status` may take, and the pacing of checks. */
+  /** `options` are for tests: how long `git status` may take, the pacing of checks, and how often the health line is written. */
   constructor(
     private readonly log: vscode.OutputChannel,
-    private readonly options: { statusTimeoutMs?: number; pacing?: PacingOptions } = {},
+    private readonly options: { statusTimeoutMs?: number; pacing?: PacingOptions; healthMs?: number } = {},
   ) {
     this.pacer = new ChangePacer(options.pacing);
     const watcher = vscode.workspace.createFileSystemWatcher('**/*');
@@ -154,6 +163,8 @@ export class RepoStore implements vscode.Disposable {
       this._onDidRemove,
     );
     this.startBackgroundRefresh();
+    this.healthEvery = options.healthMs ?? HEALTH_MS;
+    this.healthTimer = setInterval(() => this.logHealth(), this.healthEvery);
   }
 
   dispose(): void {
@@ -164,6 +175,7 @@ export class RepoStore implements vscode.Disposable {
     clearTimeout(this.discoverTimer);
     clearTimeout(this.startupTimer);
     clearInterval(this.backgroundTimer);
+    clearInterval(this.healthTimer);
   }
 
   // ---- Queries ------------------------------------------------------------
@@ -275,9 +287,7 @@ export class RepoStore implements vscode.Disposable {
     changed ||= added.length > 0 || searched.size !== this.scanned.size || result.scannedDirs.some(dir => !this.scanned.has(dir));
     this.scanned = searched;
     if (changed) this.reindex();
-    this.log.appendLine(
-      `Found ${this.repos.size} repos in ${result.scannedDirs.length} folders (${Date.now() - started} ms)`,
-    );
+    this.note(`Found ${this.repos.size} repos in ${result.scannedDirs.length} folders (${Date.now() - started} ms)`);
 
     await this.readCheapStates(added);
     const announce = this.announceDiscover || !this.discovered;
@@ -465,7 +475,7 @@ export class RepoStore implements vscode.Disposable {
       // the watcher may report only the files inside .git going away.
       entry.cheap = await readCheapState(root);
       if (!entry.cheap) this.scheduleDiscover();
-      this.log.appendLine(`${root}: ${entry.error}`);
+      this.note(`${root}: ${entry.error} (${Date.now() - started} ms)`);
     }
     const ended = Date.now();
     // Not for a repo that went away while git ran, which would be remembered for good.
@@ -571,6 +581,7 @@ export class RepoStore implements vscode.Disposable {
 
   /** For the watcher, which reports only files on disk, as only local folders are supported. */
   private onFileEvent(uri: vscode.Uri, kind: 'change' | 'create' | 'delete'): void {
+    this.fileEvents++;
     const fsPath = uri.fsPath;
     const marker = `${path.sep}.git${path.sep}`;
     const gitIndex = fsPath.indexOf(marker);
@@ -660,6 +671,36 @@ export class RepoStore implements vscode.Disposable {
     }
     if (e.affectsConfiguration('multiGitExplorer.countUntracked')) this.refreshAll();
     if (e.affectsConfiguration('multiGitExplorer.backgroundRefreshMinutes')) this.startBackgroundRefresh();
+  }
+
+  /** Writes a line to the log with the time, which the Output panel doesn't show. */
+  private note(message: string): void {
+    this.log.appendLine(`${logTime(new Date())} ${message}`);
+  }
+
+  /** Says in the log what ran in the background since the last time, to tell afterwards what a slow machine was busy with. */
+  private logHealth(): void {
+    const now = Date.now();
+    const last = this.lastHealth;
+    const memory = process.memoryUsage();
+    this.note(
+      healthLine({
+        elapsedMs: now - last.at,
+        lateMs: Math.max(0, now - last.at - this.healthEvery),
+        repos: this.repos.size,
+        gitStarted: gitStats.started - last.gitStarted,
+        gitTimedOut: gitStats.timedOut - last.gitTimedOut,
+        gitSlowestMs: gitStats.slowestMs,
+        gitRunning: gitStats.running,
+        queued: this.queue.size,
+        waiting: this.debounce.size,
+        fileEvents: this.fileEvents - last.fileEvents,
+        heapBytes: memory.heapUsed,
+        rssBytes: memory.rss,
+      }),
+    );
+    gitStats.slowestMs = 0;
+    this.lastHealth = { at: now, gitStarted: gitStats.started, gitTimedOut: gitStats.timedOut, fileEvents: this.fileEvents };
   }
 
   private startBackgroundRefresh(): void {
