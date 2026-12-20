@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- A build or a test run that writes thousands of files to a folder git ignores no longer keeps git running: once git says the folder is ignored, changes inside it start nothing.
+- A new file in a workspace folder that's a repo no longer has the workspace searched for repos again; only a new folder does.
+
 ## 1.5.4
 
 - The **Multi-Git Explorer** output log now shows the time of each line, and says every 5 minutes what ran in the background: git processes started and timed out, files the watcher reported, checks waiting, and the extension host's memory.

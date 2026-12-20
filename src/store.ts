@@ -5,7 +5,7 @@ import { discoverRepos } from './core/discovery';
 import { checkIgnore, gitStats, readStatus, type GitError } from './core/git';
 import { readCheapState, readFingerprint, type CheapState } from './core/gitDir';
 import { healthLine, logTime } from './core/health';
-import { IgnoreMemo } from './core/ignoreMemo';
+import { IgnoreMemo, foldersAbove } from './core/ignoreMemo';
 import { firstPartBelow, isInside, underOpenedFolder, withSep } from './core/paths';
 import { AdaptiveLimit, ChangePacer, clampSetting, viewSignature, type PacingOptions } from './core/pacing';
 import { gitPath, localFolders, maxConcurrency } from './workspace';
@@ -63,6 +63,8 @@ const RELEVANT_GIT_FILES = /^(HEAD|index|FETCH_HEAD|MERGE_HEAD|CHERRY_PICK_HEAD|
 const MAX_CHANGED_PATHS = 200;
 /** How many `git check-ignore` run at once, beside the status checks: a build writes to many repos together. */
 const IGNORE_CHECK_CONCURRENCY = 2;
+/** New files and folders remembered between searches for repos, to tell whether any is a folder; with more, repos are just searched for. */
+const MAX_CREATED_PATHS = 100;
 /** Stands among a repo's changed files for a change that always needs a check, such as one inside `.git`. */
 const MUST_CHECK = '';
 
@@ -101,6 +103,10 @@ export class RepoStore implements vscode.Disposable {
   private pendingChanged = new Set<string>();
   private emitTimer?: NodeJS.Timeout;
   private discoverTimer?: NodeJS.Timeout;
+  /** What appeared in searched folders since the last search: only a folder can be, or hold, a new repo. */
+  private readonly createdPaths = new Set<string>();
+  /** The search that's waiting runs whatever appeared. */
+  private mustDiscover = false;
   private lastFocusRefresh = 0;
   /** When every repo was last checked; the first checks count. */
   private lastFullRefresh = Date.now();
@@ -526,6 +532,8 @@ export class RepoStore implements vscode.Disposable {
    * Without it, as for a change inside `.git`, the repo is always checked.
    */
   private scheduleRefresh(root: string, fsPath: string = MUST_CHECK): void {
+    // Known already, as for the thousands of files a build writes to a folder git ignores: no timer, no git.
+    if (fsPath !== MUST_CHECK && this.ignoreMemos.get(root)?.get(fsPath)) return;
     let paths = this.changedPaths.get(root);
     if (!paths) this.changedPaths.set(root, (paths = new Set()));
     paths.add(paths.size < MAX_CHANGED_PATHS ? fsPath : MUST_CHECK);
@@ -550,6 +558,8 @@ export class RepoStore implements vscode.Disposable {
         void this.onlyIgnored(root, paths).then(ignored => {
           if (!ignored) this.refresh(root, Priority.Active, false);
         });
+        // Too many to tell whether the check was needed: learn what git ignores of them, so the next ones are.
+        if (paths.size > MAX_CHANGED_PATHS) void this.askIgnored(root, paths).catch(() => undefined);
       }, this.pacer.delay(root, Date.now())),
     );
   }
@@ -562,19 +572,32 @@ export class RepoStore implements vscode.Disposable {
    */
   private async onlyIgnored(root: string, paths: ReadonlySet<string>): Promise<boolean> {
     if (paths.has(MUST_CHECK)) return false;
+    try {
+      const known = await this.askIgnored(root, paths);
+      return [...paths].every(p => known.get(p));
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Asks git which of a repo's changed files it ignores, unless one is known
+   * not to be, and remembers the answers. The folders the files are in are
+   * asked about too, in the same `git check-ignore`: one that's ignored
+   * answers for every file made in it later.
+   */
+  private async askIgnored(root: string, paths: ReadonlySet<string>): Promise<IgnoreMemo> {
     let memo = this.ignoreMemos.get(root);
     if (!memo) this.ignoreMemos.set(root, (memo = new IgnoreMemo()));
     const known = memo;
-    if ([...paths].some(p => known.get(p) === false)) return false;
-    const unknown = known.unknown(paths);
+    const files = [...paths].filter(p => p !== MUST_CHECK);
+    if (files.some(p => known.get(p) === false)) return known;
+    const unknown = known.unknown(files);
     if (unknown.length) {
-      try {
-        known.learn(unknown, await this.ignoreChecks.run(() => checkIgnore(root, unknown, { gitPath: gitPath() })));
-      } catch {
-        return false;
-      }
+      const asked = [...unknown, ...known.unknown(foldersAbove(root, unknown))];
+      known.learn(asked, await this.ignoreChecks.run(() => checkIgnore(root, asked, { gitPath: gitPath() })));
     }
-    return [...paths].every(p => known.get(p));
+    return known;
   }
 
   // ---- Events ---------------------------------------------------------------
@@ -627,12 +650,14 @@ export class RepoStore implements vscode.Disposable {
         this.scheduleDiscover();
         return;
       }
-      // So may anything that appears where repos are searched for, such as a
-      // folder made by git clone, which may be reported as the folder alone,
-      // and a searched folder that goes away. Searching is quick, and rarely
-      // needed, as files seldom change outside repos.
-      if (this.scanned.has(parent) && !this.repos.has(parent) && (kind === 'create' || this.scanned.has(fsPath))) {
-        this.scheduleDiscover();
+      // So may a folder that appears where repos are searched for, such as one
+      // made by git clone, which may be reported as the folder alone, and a
+      // searched folder that goes away. A workspace folder that's a repo is
+      // searched all through, so a build's output appears there too: a new
+      // file is no repo, and is told from a folder when the search is due.
+      if (this.scanned.has(parent) && !this.repos.has(parent)) {
+        if (kind === 'create') this.scheduleDiscover(fsPath);
+        else if (this.scanned.has(fsPath)) this.scheduleDiscover();
       }
     }
     const repo = this.repoContaining(fsPath);
@@ -641,9 +666,22 @@ export class RepoStore implements vscode.Disposable {
     this.scheduleRefresh(repo.root, fsPath);
   }
 
-  private scheduleDiscover(): void {
+  /** Searches for repos once things have been quiet for a moment: always, or with `created` only if that's a folder. */
+  private scheduleDiscover(created?: string): void {
+    if (created === undefined || this.createdPaths.size >= MAX_CREATED_PATHS) this.mustDiscover = true;
+    else this.createdPaths.add(created);
     clearTimeout(this.discoverTimer);
-    this.discoverTimer = setTimeout(() => void this.discover(), DISCOVER_DEBOUNCE_MS);
+    this.discoverTimer = setTimeout(() => void this.discoverIfNeeded(), DISCOVER_DEBOUNCE_MS);
+  }
+
+  private async discoverIfNeeded(): Promise<void> {
+    const created = [...this.createdPaths];
+    this.createdPaths.clear();
+    let needed = this.mustDiscover;
+    this.mustDiscover = false;
+    // Links aren't followed by the search, so they don't count; nor does what's gone again.
+    for (let i = 0; i < created.length && !needed; i++) needed = (await fs.lstat(created[i]).catch(() => undefined))?.isDirectory() === true;
+    if (needed) await this.discover();
   }
 
   /** Coming back to the window looks for changes made elsewhere, such as in a terminal. */

@@ -291,6 +291,39 @@ export function registerStoreTests(): void {
     }
   });
 
+  test('a new file where repos are searched for starts no search, as only a folder can hold a repo', async ({ store }) => {
+    const inner = store as unknown as { discover(announce?: boolean): Promise<void>; scheduleDiscover(created?: string): void };
+    const pause = (ms: number) => new Promise(r => setTimeout(r, ms));
+    const file = at('docs', 'made-by-test.txt');
+    const folder = at('docs', 'made-by-test');
+    await store.discover();
+    await pause(1000);
+    let searches = 0;
+    const discover = inner.discover;
+    const restore = stub(inner, 'discover', (announce?: boolean) => {
+      searches++;
+      return discover.call(store, announce);
+    });
+    try {
+      writeFileSync(file, 'one\n');
+      // Gone again before the search is due.
+      inner.scheduleDiscover(at('docs', 'never-there'));
+      await pause(1500);
+      assert.equal(searches, 0, 'a file, as a build writes by the thousand in a workspace folder that\'s a repo');
+      mkdirSync(folder);
+      await waitFor('a search for a new folder', () => searches === 1);
+      await pause(1000);
+      // Too many to look at each: just search.
+      for (let i = 0; i <= 100; i++) inner.scheduleDiscover(at('docs', `made-by-test-${i}.txt`));
+      await waitFor('a search after many new files', () => searches === 2);
+    } finally {
+      restore();
+      rmSync(file, { force: true });
+      rmSync(folder, { recursive: true, force: true });
+      await pause(1000);
+    }
+  });
+
   test('repos whose check timed out rest before the next, and fewer are checked at once meanwhile', async () => {
     const pacing = { ...DEFAULT_PACING, debounceMs: 20, maxWaitMs: 50, retryMs: 400, maxRetryMs: 400 };
     // No git status finishes in a millisecond, so every check times out.
@@ -353,6 +386,8 @@ export function registerStoreTests(): void {
       check(entry: RepoEntry): Promise<void>;
       scheduleRefresh(root: string, fsPath?: string): void;
       queue: { onIdle(): Promise<void> };
+      debounce: Map<string, unknown>;
+      ignoreMemos: Map<string, { get(fsPath: string): boolean | undefined }>;
     };
     const pause = (ms: number) => new Promise(r => setTimeout(r, ms));
     const exclude = path.join(root, '.git', 'info', 'exclude');
@@ -393,10 +428,25 @@ export function registerStoreTests(): void {
       await waitFor('a check after many changes', () => checks === 3);
       await inner.queue.onIdle();
 
+      // A build writes more files than that to a folder git ignores: checked once, and git says the folder is ignored.
+      inner.ignoreMemos.delete(root);
+      for (let i = 0; i <= 200; i++) inner.scheduleRefresh(root, path.join(made[3], 'deep', `built${i}.js`));
+      await waitFor('a check for the first of them', () => checks === 4);
+      await waitFor('the folder to be known', () => inner.ignoreMemos.get(root)?.get(path.join(made[3], 'later.js')));
+      await inner.queue.onIdle();
+      for (let i = 0; i < 500; i++) inner.scheduleRefresh(root, path.join(made[3], 'deep', 'er', `more${i}.js`));
+      assert.equal(inner.debounce.has(root), false, 'the rest wait for nothing');
+      await pause(1500);
+      assert.equal(checks, 4, 'and start no git');
+
       // When git can't be asked, the repo is checked, which shows why.
       await config.update('path', '/nonexistent/git', vscode.ConfigurationTarget.Global);
       writeFileSync(made[1], '');
       await waitFor('the error', () => store.get(root)?.error);
+      const failed = checks;
+      for (let i = 0; i <= 200; i++) inner.scheduleRefresh(root, path.join(root, `m${i}.testlog`));
+      await waitFor('a check after many changes, though git can\'t say which it ignores', () => checks > failed);
+      await inner.queue.onIdle();
     } finally {
       await config.update('path', undefined, vscode.ConfigurationTarget.Global);
       restore();
