@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.5.4
 
 - The **Multi-Git Explorer** output log now shows the time of each line, and says every 5 minutes what ran in the background: git processes started and timed out, files the watcher reported, checks waiting, and the extension host's memory.
 
