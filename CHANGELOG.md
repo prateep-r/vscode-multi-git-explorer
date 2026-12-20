@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.5.5
 
 - A build or a test run that writes thousands of files to a folder git ignores no longer keeps git running: once git says the folder is ignored, changes inside it start nothing.
 - A new file in a workspace folder that's a repo no longer has the workspace searched for repos again; only a new folder does.
