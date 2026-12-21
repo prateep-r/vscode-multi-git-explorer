@@ -171,13 +171,14 @@ export function registerStoreTests(): void {
     assert.ok(early.all().every(r => !r.requested));
   });
 
-  test('focus and the background tick re-check every repo as before, and in a large workspace only the changed ones, with all every 30 minutes', async ({ store }) => {
+  test('focus and the background tick re-check every repo as before, and in a large workspace only the changed ones, with the others in turn', async ({ store }) => {
     await waitFor('the repos', () => store.isLarge());
     const calls: string[] = [];
-    const inner = store as unknown as { onWindowState(state: { focused: boolean }): void; onBackgroundTick(): void; lastFocusRefresh: number; lastFullRefresh: number };
+    const inner = store as unknown as { onWindowState(state: { focused: boolean }): void; onBackgroundTick(everyMs: number): void; lastFocusRefresh: number };
     const restore = [
       stub(store, 'refreshAll', () => void calls.push('all')),
       stub(store, 'refreshChanged', async () => void calls.push('changed')),
+      stub(store, 'refresh', () => void calls.push('turn')),
     ];
     const focus = () => {
       inner.lastFocusRefresh = 0;
@@ -186,30 +187,76 @@ export function registerStoreTests(): void {
     try {
       restore.push(stub(store, 'isLarge', () => false));
       focus();
-      inner.onBackgroundTick();
+      inner.onBackgroundTick(300_000);
       assert.deepEqual(calls.splice(0), ['all', 'all'], 'a workspace of up to 100 repos');
       restore.pop()!();
 
       assert.ok(store.isLarge(), 'the 300-repo sample');
-      inner.lastFullRefresh = Date.now();
       focus();
-      inner.onBackgroundTick();
-      assert.deepEqual(calls.splice(0), ['changed', 'changed']);
-      inner.lastFullRefresh = Date.now() - 31 * 60_000;
-      inner.onBackgroundTick();
-      assert.deepEqual(calls.splice(0), ['all'], 'every repo, half an hour after the last time');
+      // Of the 30 minutes in which every repo has its turn, a tick of a millisecond is one repo's.
+      inner.onBackgroundTick(1);
+      assert.deepEqual(calls.splice(0), ['changed', 'changed', 'turn']);
     } finally {
       restore.reverse().forEach(r => r());
     }
-    // Refresh counts as checking every repo.
-    const before = inner.lastFullRefresh;
-    const quiet = stub(store, 'refresh', () => undefined);
+  });
+
+  test('the repos of a large workspace are checked in turn, one at a time, and never all at once', async () => {
+    // Every repo has its turn each 400 ms here, in place of each 30 minutes.
+    const fresh = new RepoStore({ appendLine: () => undefined } as unknown as vscode.OutputChannel, { fullRefreshMs: 400 });
+    const inner = fresh as unknown as {
+      sweep(everyMs: number): void;
+      sortedRoots: string[];
+      pacer: { isResting(root: string, now: number): boolean };
+    };
+    const turns: { root: string; priority: number; announce: boolean; at: number }[] = [];
+    const restore = [stub(fresh, 'refresh', (root, priority, announce) => void turns.push({ root, priority: priority!, announce: announce!, at: Date.now() }))];
     try {
-      store.refreshAll();
+      await fresh.discover();
+      turns.length = 0;
+      const roots = inner.sortedRoots;
+      assert.ok(roots.length > 100);
+
+      // A tick every 4 ms is a hundredth of the time, so a hundredth of the repos, a tick apart at the least.
+      const share = Math.ceil(roots.length / 100);
+      inner.sweep(4);
+      assert.equal(turns.length, 1, 'one at once, the rest later');
+      await waitFor('the first turns', () => turns.length === share);
+      assert.deepEqual(turns.map(t => t.root), roots.slice(0, share));
+      assert.ok(turns.every(t => t.priority === Priority.Background && !t.announce), 'as the other checks the store starts by itself');
+
+      // The next tick goes on where the last stopped, and leaves a repo that's resting after a timeout.
+      const resting = roots[share + 1];
+      restore.push(stub(inner.pacer, 'isResting', root => root === resting));
+      turns.length = 0;
+      inner.sweep(4);
+      await waitFor('the next turns', () => turns.length === share - 1);
+      await new Promise(r => setTimeout(r, 50));
+      assert.deepEqual(turns.map(t => t.root), roots.slice(share, share * 2).filter(root => root !== resting));
+      restore.pop()!();
+
+      // A tick as long as the whole time, or longer, gives every repo its turn, spread over the tick.
+      turns.length = 0;
+      inner.sweep(800);
+      await waitFor('a few turns', () => turns.length >= 3);
+      assert.ok(turns.length < roots.length / 2, 'not all at once');
+      assert.ok(turns[2].at - turns[0].at >= 3, 'with time between them');
+      // A new tick takes over from the last one, and going away stops it.
+      inner.sweep(800);
+      fresh.dispose();
+      const stopped = turns.length;
+      await new Promise(r => setTimeout(r, 50));
+      assert.equal(turns.length, stopped);
+
+      // With no repos left, a turn checks nothing.
+      inner.sortedRoots = [];
+      turns.length = 0;
+      inner.sweep(4);
+      assert.deepEqual(turns.map(t => t.root), [undefined]);
     } finally {
-      quiet();
+      restore.reverse().forEach(r => r());
+      fresh.dispose();
     }
-    assert.ok(inner.lastFullRefresh > before);
   });
 
   test('a check of a submodule re-checks the repo it is in, whose status shows it', async ({ store }) => {

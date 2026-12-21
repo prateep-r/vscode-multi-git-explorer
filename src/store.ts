@@ -41,8 +41,9 @@ const FOCUS_THROTTLE_MS = 10_000;
 /**
  * Workspaces with more repos than this are checked more sparingly, since a
  * git process per repo adds up: on focus and in the background only the
- * repos whose `.git` changed are checked, every repo only every
- * FULL_REFRESH_MS, and at startup the repos off screen wait STARTUP_PAUSE_MS.
+ * repos whose `.git` changed are checked, the others one at a time so that
+ * each has its turn every FULL_REFRESH_MS, and at startup the repos off
+ * screen wait STARTUP_PAUSE_MS.
  */
 export const LARGE_WORKSPACE_REPOS = 100;
 /**
@@ -51,7 +52,12 @@ export const LARGE_WORKSPACE_REPOS = 100;
  * can start up first.
  */
 export const STARTUP_PAUSE_MS = 5_000;
-/** How often the background refresh checks every repo of a large workspace, to catch what the file watcher missed. */
+/**
+ * How often the background refresh checks each repo of a large workspace, to
+ * catch what the file watcher missed. They're checked in turn, spread evenly
+ * over this time: a git process for every repo at once is a burst of process
+ * launches, which security software that inspects each one can choke on.
+ */
 const FULL_REFRESH_MS = 30 * 60_000;
 /** The longest `backgroundRefreshMinutes`: a day. A timer of more than 24.8 days fires at once, over and over. */
 const MAX_BACKGROUND_MINUTES = 24 * 60;
@@ -108,9 +114,11 @@ export class RepoStore implements vscode.Disposable {
   /** The search that's waiting runs whatever appeared. */
   private mustDiscover = false;
   private lastFocusRefresh = 0;
-  /** When every repo was last checked; the first checks count. */
-  private lastFullRefresh = Date.now();
   private backgroundTimer?: NodeJS.Timeout;
+  /** The next check of a repo in its turn (see `sweep`). */
+  private sweepTimer?: NodeJS.Timeout;
+  /** How many repos have had their turn: the next is this far into `sortedRoots`, going round. */
+  private sweepAt = 0;
   private startupTimer?: NodeJS.Timeout;
   private readonly healthEvery: number;
   private readonly healthTimer: NodeJS.Timeout;
@@ -147,10 +155,10 @@ export class RepoStore implements vscode.Disposable {
   /** Fires with a file or folder that was removed, so what's remembered of it can be dropped. */
   readonly onDidRemove = this._onDidRemove.event;
 
-  /** `options` are for tests: how long `git status` may take, the pacing of checks, and how often the health line is written. */
+  /** `options` are for tests: how long `git status` may take, the pacing of checks, how often the health line is written, and how long the repos of a large workspace take to all have their turn. */
   constructor(
     private readonly log: vscode.OutputChannel,
-    private readonly options: { statusTimeoutMs?: number; pacing?: PacingOptions; healthMs?: number } = {},
+    private readonly options: { statusTimeoutMs?: number; pacing?: PacingOptions; healthMs?: number; fullRefreshMs?: number } = {},
   ) {
     this.pacer = new ChangePacer(options.pacing);
     const watcher = vscode.workspace.createFileSystemWatcher('**/*');
@@ -181,6 +189,7 @@ export class RepoStore implements vscode.Disposable {
     clearTimeout(this.discoverTimer);
     clearTimeout(this.startupTimer);
     clearInterval(this.backgroundTimer);
+    clearTimeout(this.sweepTimer);
     clearInterval(this.healthTimer);
   }
 
@@ -410,7 +419,6 @@ export class RepoStore implements vscode.Disposable {
    */
   refreshAll(priority: number = Priority.Background): void {
     const now = Date.now();
-    this.lastFullRefresh = now;
     const byUser = priority === Priority.User;
     // What git ignores may have changed where no watcher looks, such as the user's global excludes file.
     if (byUser) this.ignoreMemos.clear();
@@ -694,9 +702,31 @@ export class RepoStore implements vscode.Disposable {
     else this.refreshAll(Priority.Background);
   }
 
-  private onBackgroundTick(): void {
-    if (this.isLarge() && Date.now() - this.lastFullRefresh < FULL_REFRESH_MS) void this.refreshChanged();
-    else this.refreshAll(Priority.Background);
+  /** `everyMs` is how long until the next tick. */
+  private onBackgroundTick(everyMs: number): void {
+    if (!this.isLarge()) return this.refreshAll(Priority.Background);
+    void this.refreshChanged();
+    this.sweep(everyMs);
+  }
+
+  /**
+   * Checks the next repos in their turn, one at a time and spread evenly
+   * over `everyMs`: as many as it takes for every repo to have its turn
+   * every FULL_REFRESH_MS. Repos whose last check timed out are left until
+   * they've rested.
+   */
+  private sweep(everyMs: number): void {
+    clearTimeout(this.sweepTimer);
+    const share = Math.min(1, everyMs / (this.options.fullRefreshMs ?? FULL_REFRESH_MS));
+    let left = Math.ceil(this.sortedRoots.length * share);
+    const gap = everyMs / left;
+    const step = () => {
+      // With no repos left there's no root, and nothing is checked.
+      const root = this.sortedRoots[this.sweepAt++ % this.sortedRoots.length];
+      if (!this.pacer.isResting(root, Date.now())) this.refresh(root, Priority.Background, false);
+      if (--left > 0) this.sweepTimer = setTimeout(step, gap);
+    };
+    step();
   }
 
   private onConfigChange(e: vscode.ConfigurationChangeEvent): void {
@@ -743,9 +773,11 @@ export class RepoStore implements vscode.Disposable {
 
   private startBackgroundRefresh(): void {
     clearInterval(this.backgroundTimer);
+    clearTimeout(this.sweepTimer);
     const minutes = clampSetting(config().get('backgroundRefreshMinutes'), 0, MAX_BACKGROUND_MINUTES, 5);
     if (minutes > 0) {
-      this.backgroundTimer = setInterval(() => this.onBackgroundTick(), minutes * 60_000);
+      const everyMs = minutes * 60_000;
+      this.backgroundTimer = setInterval(() => this.onBackgroundTick(everyMs), everyMs);
     }
   }
 }

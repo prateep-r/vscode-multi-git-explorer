@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- In a workspace of more than 100 repos, the background refresh no longer runs git in every repo at once every 30 minutes. The repos are now checked one at a time, spread evenly over those 30 minutes, so each is still checked as often. A burst of that many git processes could bring a machine to a halt where security software inspects every process that starts.
+
 ## 1.5.5
 
 - A build or a test run that writes thousands of files to a folder git ignores no longer keeps git running: once git says the folder is ignored, changes inside it start nothing.

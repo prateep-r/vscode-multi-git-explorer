@@ -1138,7 +1138,7 @@
           "type": "number",
           "default": 5,
           "minimum": 0,
-          "description": "Re-check every repo in the background this often, in minutes. 0 turns it off. This never fetches from remotes. In a workspace of more than 100 repos, it re-checks only the repos whose commits, branches, index or stash changed, and every repo once every 30 minutes."
+          "description": "Re-check every repo in the background this often, in minutes. 0 turns it off. This never fetches from remotes. In a workspace of more than 100 repos, it re-checks only the repos whose commits, branches, index or stash changed, and the other repos one at a time, each once every 30 minutes."
         }
       }
     },
