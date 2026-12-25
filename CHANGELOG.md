@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.5.7
 
 - In a workspace of more than 100 repos, opening the window no longer runs git in every repo at once either. The repos on screen are still checked at once; the others are checked one at a time, four a second, starting 5 seconds after the window opens. A repo is checked at once when its row is drawn or a command needs it.
 
