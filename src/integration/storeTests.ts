@@ -120,9 +120,10 @@ export function registerStoreTests(): void {
     assert.equal(lines.length, written, 'nothing more once disposed');
   });
 
-  test('in a large workspace, the first search checks the repos on screen at once, and the rest after a pause', async () => {
+  test('in a large workspace, the first search checks the repos on screen at once, and the rest after a pause, one at a time', async () => {
     const lines: string[] = [];
-    const fresh = new RepoStore({ appendLine: (l: string) => void lines.push(l) } as unknown as vscode.OutputChannel);
+    // The rest are 5 ms apart here, in place of 250 ms.
+    const fresh = new RepoStore({ appendLine: (l: string) => void lines.push(l) } as unknown as vscode.OutputChannel, { startupGapMs: 5 });
     const added = at('docs', 'added-later');
     rmSync(added, { recursive: true, force: true });
     try {
@@ -142,6 +143,9 @@ export function registerStoreTests(): void {
       decorations.dispose();
       await waitFor('the repo on screen', () => repos[0].status);
       assert.ok(repos.slice(1).every(r => !r.status), 'the rest wait');
+      await waitFor('the first of the rest', () => repos.slice(1).some(r => r.requested));
+      const asked = repos.filter(r => r.requested).length;
+      assert.ok(asked < repos.length / 2, `one at a time, not all at once: ${asked} of ${repos.length}`);
       await waitFor('the rest', () => fresh.progress().done === repos.length);
       assert.ok(!gone.requested, 'not the one that went away');
 

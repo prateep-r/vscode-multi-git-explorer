@@ -43,7 +43,7 @@ const FOCUS_THROTTLE_MS = 10_000;
  * git process per repo adds up: on focus and in the background only the
  * repos whose `.git` changed are checked, the others one at a time so that
  * each has its turn every FULL_REFRESH_MS, and at startup the repos off
- * screen wait STARTUP_PAUSE_MS.
+ * screen wait STARTUP_PAUSE_MS and are then checked one every STARTUP_GAP_MS.
  */
 export const LARGE_WORKSPACE_REPOS = 100;
 /**
@@ -52,6 +52,12 @@ export const LARGE_WORKSPACE_REPOS = 100;
  * can start up first.
  */
 export const STARTUP_PAUSE_MS = 5_000;
+/**
+ * How long after one of those repos is asked for the next is, so that the
+ * first checks of a large workspace aren't a burst of process launches
+ * either (see FULL_REFRESH_MS).
+ */
+const STARTUP_GAP_MS = 250;
 /**
  * How often the background refresh checks each repo of a large workspace, to
  * catch what the file watcher missed. They're checked in turn, spread evenly
@@ -155,10 +161,10 @@ export class RepoStore implements vscode.Disposable {
   /** Fires with a file or folder that was removed, so what's remembered of it can be dropped. */
   readonly onDidRemove = this._onDidRemove.event;
 
-  /** `options` are for tests: how long `git status` may take, the pacing of checks, how often the health line is written, and how long the repos of a large workspace take to all have their turn. */
+  /** `options` are for tests: how long `git status` may take, the pacing of checks, how often the health line is written, how long the repos of a large workspace take to all have their turn, and how far apart its first checks are. */
   constructor(
     private readonly log: vscode.OutputChannel,
-    private readonly options: { statusTimeoutMs?: number; pacing?: PacingOptions; healthMs?: number; fullRefreshMs?: number } = {},
+    private readonly options: { statusTimeoutMs?: number; pacing?: PacingOptions; healthMs?: number; fullRefreshMs?: number; startupGapMs?: number } = {},
   ) {
     this.pacer = new ChangePacer(options.pacing);
     const watcher = vscode.workspace.createFileSystemWatcher('**/*');
@@ -314,8 +320,20 @@ export class RepoStore implements vscode.Disposable {
     };
     // In a large workspace, repos drawn on screen are asked for during the pause, by the decorations.
     if (this.discovered || !this.isLarge()) checkAdded();
-    else this.startupTimer = setTimeout(checkAdded, STARTUP_PAUSE_MS);
+    else this.startupTimer = setTimeout(() => this.checkInTurn(added), STARTUP_PAUSE_MS);
     this.discovered = true;
+  }
+
+  /**
+   * Asks for the first check of `entries` one at a time, from `next` on,
+   * STARTUP_GAP_MS apart. Those asked for meanwhile, as by their row being
+   * drawn, and those another search dropped take no turn.
+   */
+  private checkInTurn(entries: readonly RepoEntry[], next = 0): void {
+    while (next < entries.length && (entries[next].requested || this.repos.get(entries[next].root) !== entries[next])) next++;
+    if (next === entries.length) return;
+    this.requestStatus(entries[next], Priority.Background);
+    this.startupTimer = setTimeout(() => this.checkInTurn(entries, next + 1), this.options.startupGapMs ?? STARTUP_GAP_MS);
   }
 
   /** Searches one folder that was past the depth limit. */

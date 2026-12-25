@@ -23,7 +23,8 @@ test('finds every repo within the depth limit and checks them all', async ({ sto
   const started = Date.now();
   await waitFor('discovery', () => store.all().length === 299);
   const found = Date.now() - started;
-  await waitFor('all status checks', () => store.progress().done === 299);
+  // The repos off screen wait 5 seconds, and are then checked four a second.
+  await waitFor('all status checks', () => store.progress().done === 299, 150_000);
   console.log(`    discovery ${found} ms, all 299 checked after ${Date.now() - started} ms`);
 });
 

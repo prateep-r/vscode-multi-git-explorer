@@ -400,7 +400,7 @@ Moving and renaming go through VS Code the same way as in the built-in Explorer,
 
 ## Performance
 
-Tested with 300 repos: they are found in about 50 ms, every repo shows its branch immediately, and all statuses are checked in about 4 seconds in the background.
+Tested with 300 repos: they are found in about 50 ms, every repo shows its branch immediately, and the repos on screen show their status in under a second. With more than 100 repos, the others are checked one at a time, four a second, so the machine isn't hit by hundreds of git processes at once: all 300 are checked after about 80 seconds.
 
 - **Branch and in-progress state** (merge, rebase, and so on) are read directly from files in `.git`, without running git.
 - **`git status`** runs through a queue, a few repos at a time. Repos you're working in go first, then repos on screen, then the rest.
